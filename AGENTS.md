@@ -24,12 +24,14 @@ release-inspection guard is the first rule, not the scope of the project.
   A hook never rewrites or runs a command itself; non-matching calls produce no
   output and exit 0.
 - **Repeatable install that preserves configuration.** `install.py install`
-  must give the same result when run again, without duplicates. It changes only
-  this package's own registrations and keeps unrelated settings, hooks, Codex
-  trust and instructions. It never edits other configuration (for example
-  OpenClaw's `openclaw.json`) or works around an approval or hook policy.
+  must give the same result when run again, without duplicates. In user
+  configuration it changes only this package's own registrations (plus the
+  Codex trust indices that shift with them) and keeps unrelated settings,
+  hooks, trust and instructions. It never edits other configuration (for
+  example OpenClaw's `openclaw.json`) or works around an approval or hook
+  policy.
 - **Runtime constraints.** Hooks use only the Python standard library and run
-  on Python 3.9. The installer needs 3.11+.
+  on Python 3.9+. The installer needs 3.11+.
 
 ## Adding a hook
 
@@ -41,8 +43,12 @@ release-inspection guard is the first rule, not the scope of the project.
    calls it must refuse, calls it must allow (including the safe alternative
    and near misses), and the content of the refusal.
 3. Optionally `docs/<topic>.md`, documentation for people. It is not installed.
-4. `install.py`: add one line to `HOOKS` (event, matcher, script name). For an
-   event other than `PreToolUse`, also add its Codex key to `CODEX_EVENT_KEYS`.
+4. `install.py`: add one line to `HOOKS` (event, matcher, script name). Only
+   `PreToolUse` hooks are supported today: the Codex part of the installer
+   writes and checks only `PreToolUse` groups and `pre_tool_use` trust, and
+   refuses to write if any other hook event would change. A hook on another
+   event needs installer changes (`codex_edit`, `CODEX_EVENT_KEYS`) and tests
+   first.
 
 ## Tests
 
@@ -57,7 +63,7 @@ release-inspection guard is the first rule, not the scope of the project.
   installed and no rule text in any instruction file, a matching call is
   refused before it runs and the agent can continue with the safe alternative,
   while a non-matching call runs normally. Use synthetic data only.
-- Codex installer tests run only with a real Codex binary
+- Codex trust tests run only with a real Codex binary
   (`AGENT_SAFETY_HOOKS_CODEX_BIN` or the standalone install).
 
 ## Releases

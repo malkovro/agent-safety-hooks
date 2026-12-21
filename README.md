@@ -1,10 +1,9 @@
 # agent-safety-hooks
 
-Coding agents repeat a small set of avoidable mistakes: commands that leak
-secrets into their own output, destructive variants of a routine command, and
-similar. This project corrects such mistakes with targeted pre-execution hooks
-for Claude Code and Codex. A hook looks at the tool call the agent is about to
-make. If it matches a known mistake, the hook refuses the call before it runs
+Coding agents repeat avoidable mistakes, such as running a command whose
+output leaks secrets into their own context. This project corrects such mistakes
+with targeted pre-execution hooks for Claude Code and Codex. A hook looks at the
+tool call the agent is about to make. If it matches a known mistake, the hook refuses the call before it runs
 and tells the agent why, plus a safe alternative to use instead. Any other call
 passes through untouched. The hooks never rewrite or run anything themselves.
 
@@ -34,8 +33,9 @@ The project is not tied to one tool. The Heroku guard below is its first rule.
   a general command policy, sandbox or security framework.
 - A hook refuses and explains. It does not run a substitute command for the
   agent.
-- The installer changes only its own hook registrations (and removes guidance
-  that 0.1.0 installed). Your other settings, hooks, Codex trust and
+- In your configuration the installer changes only its own hook registrations
+  (and the Codex trust indices that shift with them, see step 4 below) and
+  removes guidance that 0.1.0 installed. Your other settings, hooks, trust and
   instructions are kept. It does not override another tool's approval or hook
   policy (see [OpenClaw-managed Codex homes](#openclaw-managed-codex-homes)).
 - Hooks see command text only; see [Limits](#limits).
@@ -69,7 +69,7 @@ Options:
 
 ### What install does
 
-1. Copies the hooks and the installer to
+1. Copies the hooks, the installer, `README.md`, `CHANGELOG.md` and `VERSION` to
    `~/.local/share/agent-safety-hooks/versions/<version>/`, writes `BUILD.json`
    (version, git commit, dirty flag) there, and switches the `current` symlink
    to it atomically. Hooks are registered by the stable path
@@ -201,6 +201,6 @@ tests, release steps) are in [AGENTS.md](AGENTS.md).
 `--prefix`, `--claude-home` and every `--codex-home` explicitly, so no test can
 fall back to your real homes. When trying the installer by hand, do the same:
 `install`/`uninstall` without `--codex-home` act on `$CODEX_HOME` or `~/.codex`.
-Its Codex tests run only when a real Codex binary is available
+Its Codex trust tests run only when a real Codex binary is available
 (`AGENT_SAFETY_HOOKS_CODEX_BIN` or the standalone install), so CI covers the
 Claude side and the hooks.
