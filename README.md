@@ -3,9 +3,9 @@
 Coding agents repeat avoidable mistakes, such as running a command whose
 output leaks secrets into their own context. This project corrects such mistakes
 with targeted pre-execution hooks for Claude Code and Codex. A hook looks at the
-tool call the agent is about to make. If it matches a known mistake, the hook refuses the call before it runs
-and tells the agent why, plus a safe alternative to use instead. Any other call
-passes through untouched. The hooks never rewrite or run anything themselves.
+tool call the agent is about to make. If it matches a known mistake, the hook
+refuses the call before it runs and tells the agent why, plus a safe alternative
+to use instead. Any other call passes through untouched. The hooks never rewrite or run anything themselves.
 
 ## Why reactive
 
