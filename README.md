@@ -96,14 +96,17 @@ Version 0.1.0 also copied each rule's guidance into `~/.claude/CLAUDE.md` and
 guidance, and only that guidance:
 
 - a `<!-- agent-safety-hooks:begin ... -->` / `<!-- agent-safety-hooks:end -->`
-  block whose content is exactly the text 0.1.0 installed;
-- the same text written without the markers, when it stands as a whole block
-  (start of file or blank line before it; end of file, blank line or heading
-  after it).
+  block (each marker alone on its line) whose content is exactly the text 0.1.0
+  installed;
+- the same text written without the markers, when it is a whole section: start
+  of file or a blank line before it, and after it the end of the file or the
+  next `#`/`##` heading. If your own text continues under that heading, the
+  section is not touched.
 
-Everything else in those files is kept byte for byte, apart from the blank lines
-where the removed block was. A marked block whose content was changed by hand is
-left in place and reported (`keptChanged`); `status` then reports it under
+Everything else in those files is kept byte for byte (LF or CRLF line endings
+included), apart from the line breaks where the removed block was. A marked
+block whose content was changed by hand is left in place, including any 0.1.0
+text inside it, and reported (`keptChanged`); `status` then reports it under
 `guidance` and is not ok until you remove it yourself. A file that held nothing
 but the old guidance is left empty rather than deleted, so symlinks to it (for
 example a failover home's `AGENTS.md`) keep working. Rerun `install` once per
@@ -126,13 +129,12 @@ not OpenClaw's own configuration (`openclaw.json`). The supported handling is:
   `hooks/list`, and `install` removes 0.1.0 guidance from its `AGENTS.md`.
 - The installer writes only its marked block (hook plus Codex trust) in that
   file's user layer and touches nothing outside `hooks`. It never edits
-  `openclaw.json`, OpenClaw's tool policy, approvals, sandbox or model settings.
-  OpenClaw adds its own per-turn hook relay as a separate session layer; the
-  two coexist.
-- Turns that OpenClaw restricts by policy (native hook relay disabled, ring
-  zero, private completions) run with native hooks off by design. The installer
-  does not try to re-enable hooks there; those turns are governed by OpenClaw's
-  own policy and are not covered by this package.
+  `openclaw.json`, OpenClaw's tool policy, approvals, sandbox or model settings,
+  and needs no OpenClaw approval to be bypassed.
+- Turns in which OpenClaw turns native Codex hooks off by its own policy are
+  not covered by this package. The installer does not try to re-enable hooks
+  or change that policy; see OpenClaw's Codex harness documentation for which
+  turns those are.
 - With `homeScope: "user"`, OpenClaw uses the native `~/.codex` home, which the
   default install already covers.
 

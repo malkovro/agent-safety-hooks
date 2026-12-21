@@ -56,6 +56,10 @@ def read(path):
     return Path(path).read_text()
 
 
+def exact(path):
+    return Path(path).read_bytes().decode()
+
+
 class InstallTest(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="ash-test-"))
@@ -151,14 +155,27 @@ class InstallTest(unittest.TestCase):
             "quoted": ("> " + g, "> " + g),
             # unrelated instructions only
             "unrelated": ("# Mine\n\nUse tabs.\n", "# Mine\n\nUse tabs.\n"),
+            # CRLF file: the guidance goes, every other line ending stays CRLF
+            "crlf": ("# Mine\r\n\r\nA.\r\n\r\n" + marked.replace("\n", "\r\n") + "\r\n" + g.replace("\n", "\r\n")
+                     + "\r\n## Other\r\n\r\nB.\r\n", "# Mine\r\n\r\nA.\r\n\r\n## Other\r\n\r\nB.\r\n"),
+            # the user's own paragraph continues under the same heading: keep it all
+            "user-text-under-heading": ("# Mine\n\nA.\n\n" + g + "\nMy own note on releases.\n",
+                                        "# Mine\n\nA.\n\n" + g + "\nMy own note on releases.\n"),
+            # the begin marker quoted in the user's text does not pair with the real block
+            "marker-quoted": ("Note: `" + ash.MD_BEGIN + "` marks managed text.\n\n" + marked,
+                              "Note: `" + ash.MD_BEGIN + "` marks managed text.\n"),
+            # a begin marker alone without its end, then a real block
+            "lone-begin": (ash.MD_BEGIN + "\nmine\n\n" + marked, ash.MD_BEGIN + "\nmine\n"),
+            # no trailing newline, extra blank lines at the end of the user's text
+            "tail-kept": (marked + "\nuser\n\n\n", "user\n\n\n"),
         }
         for name, (before, want) in cases.items():
             with self.subTest(case=name):
-                (self.claude / "CLAUDE.md").write_text(before)
+                (self.claude / "CLAUDE.md").write_bytes(before.encode())
                 self.install("--no-codex")
-                self.assertEqual(read(self.claude / "CLAUDE.md"), want)
+                self.assertEqual(exact(self.claude / "CLAUDE.md"), want)
                 self.install("--no-codex")  # repeat: nothing comes back, nothing else goes
-                self.assertEqual(read(self.claude / "CLAUDE.md"), want)
+                self.assertEqual(exact(self.claude / "CLAUDE.md"), want)
                 st = run("status", "--prefix", str(self.prefix), "--claude-home", str(self.claude), "--no-codex")
                 self.assertEqual(st.returncode, 0, st.stdout)
                 self.assertEqual(json.loads(st.stdout)["guidance"][str(self.claude / "CLAUDE.md")], "none")
@@ -167,13 +184,18 @@ class InstallTest(unittest.TestCase):
     def test_marked_block_changed_by_hand_is_kept_and_reported(self):
         sys.path.insert(0, str(ROOT))
         import install as ash
-        text = "# Notes\n\n" + ash.MD_BEGIN + "\n## Heroku release inspection\n\nMy own words.\n" + ash.MD_END + "\n"
-        (self.claude / "CLAUDE.md").write_text(text)
-        out = json.loads(self.install("--no-codex").stdout)
-        self.assertEqual(read(self.claude / "CLAUDE.md"), text)
-        self.assertEqual(out["guidance"][str(self.claude / "CLAUDE.md")]["keptChanged"], ["marked block with changed content"])
-        st = run("status", "--prefix", str(self.prefix), "--claude-home", str(self.claude), "--no-codex")
-        self.assertEqual(st.returncode, 1)
+        for inner in ("## Heroku release inspection\n\nMy own words.\n",
+                      # 0.1.0 text plus the user's own lines inside the markers: keep all of it
+                      "my note\n\n" + ash.LEGACY_GUIDANCE[0] + "\nmore\n"):
+            with self.subTest(inner=inner[:20]):
+                text = "# Notes\n\n" + ash.MD_BEGIN + "\n" + inner + ash.MD_END + "\n"
+                (self.claude / "CLAUDE.md").write_text(text)
+                out = json.loads(self.install("--no-codex").stdout)
+                self.assertEqual(exact(self.claude / "CLAUDE.md"), text)
+                self.assertEqual(out["guidance"][str(self.claude / "CLAUDE.md")]["keptChanged"],
+                                 ["marked block with changed content"])
+                st = run("status", "--prefix", str(self.prefix), "--claude-home", str(self.claude), "--no-codex")
+                self.assertEqual(st.returncode, 1)
 
     @unittest.skipIf(sys.version_info < (3, 11), "installer needs tomllib")
     def test_upgrade_from_0_1_0_install_removes_its_guidance(self):
@@ -475,9 +497,14 @@ class InstallTest(unittest.TestCase):
 
     @unittest.skipIf(sys.version_info < (3, 11), "installer needs tomllib")
     def test_failed_reinstall_of_same_version_restores_previous_installation(self):
+        sys.path.insert(0, str(ROOT))
+        import install as ash
         settings = {"model": "opus"}
         (self.claude / "settings.json").write_text(json.dumps(settings))
         self.install("--no-codex")
+        # 0.1.0 guidance in both files: the failed install must put it back too.
+        guidance = "# Notes\n\n" + ash.MD_BEGIN + "\n" + ash.LEGACY_GUIDANCE[0] + ash.MD_END + "\n"
+        (self.claude / "CLAUDE.md").write_text(guidance)
         version_dir = self.prefix / "versions" / read(ROOT / "VERSION").strip()
         (version_dir / "MARKER").write_text("contents of the earlier install\n")
 
@@ -492,6 +519,7 @@ class InstallTest(unittest.TestCase):
         codex_home = self.tmp / ".codex"
         codex_home.mkdir()
         (codex_home / "config.toml").write_text('model = "gpt-5.5"\n')
+        (codex_home / "AGENTS.md").write_text(guidance)
         fake = self.tmp / "untrusting-codex"
         fake.write_text("#!%s\n%s" % (sys.executable, UNTRUSTING_CODEX))
         fake.chmod(0o755)
@@ -502,6 +530,8 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(snapshot(), before)
         self.assertEqual(read(codex_home / "config.toml"), 'model = "gpt-5.5"\n')
         self.assertEqual(read(version_dir / "MARKER"), "contents of the earlier install\n")
+        self.assertEqual(exact(self.claude / "CLAUDE.md"), guidance)
+        self.assertEqual(exact(codex_home / "AGENTS.md"), guidance)
 
 
 # Stand-in for `codex app-server` that lists the hooks in $CODEX_HOME/config.toml

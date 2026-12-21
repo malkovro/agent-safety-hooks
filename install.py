@@ -102,7 +102,7 @@ def atomic_write(path, text):
     real.parent.mkdir(parents=True, exist_ok=True)
     mode = real.stat().st_mode & 0o7777 if real.exists() else 0o600
     fd, tmp = tempfile.mkstemp(dir=real.parent, prefix="." + real.name + ".")
-    with os.fdopen(fd, "w") as f:
+    with os.fdopen(fd, "w", newline="") as f:
         f.write(text)
     os.chmod(tmp, mode)
     os.replace(tmp, real)
@@ -461,75 +461,109 @@ def codex_check(binary, home, prefix):
 
 # ---------------------------------------------------------------- legacy guidance (Markdown)
 
-def _cut(text, start, end):
-    """text without text[start:end], joining what is left with one blank line."""
-    before, after = text[:start].rstrip("\n"), text[end:].lstrip("\n")
-    before = before if before.strip() else ""
+def read_exact(path):
+    """File text with its line endings as they are (no newline translation)."""
+    with open(path, newline="") as f:
+        return f.read()
+
+
+def _cut(text, start, end, nl):
+    """text without text[start:end]. Only the line breaks next to the cut change:
+    what is left on both sides is joined by one blank line."""
+    before, after = text[:start], text[end:]
+    while before.endswith(nl):
+        before = before[:-len(nl)]
+    while after.startswith(nl):
+        after = after[len(nl):]
+    if not before.strip():
+        before = ""
     if before and after:
-        return before + "\n\n" + after
-    rest = before or after
-    return rest.rstrip("\n") + "\n" if rest.strip() else ""
+        return before + nl + nl + after
+    if before:
+        return before + nl
+    return after if after.strip() else ""
 
 
-def _standalone(text, start, end):
-    """Is text[start:end] a whole block: blank line (or file start) before it,
-    and the file end, a blank line or a heading after it?"""
+def _standalone(text, start, end, nl):
+    """Is text[start:end] a whole section: file start or a blank line before it,
+    and after it the file end or (after blank lines) a heading of level 1 or 2,
+    so no text of the user's runs on under the same heading?"""
     pre, post = text[:start], text[end:]
-    return (not pre.strip() or pre.endswith("\n\n")) and (
-        not post.strip() or post.startswith("\n\n") or post.startswith("\n#"))
+    if pre.strip() and not pre.endswith(nl + nl):
+        return False
+    if post and not post.startswith(nl):
+        return False
+    rest = post.lstrip("\r\n")
+    return not rest.strip() or re.match(r"#{1,2}[ \t]", rest) is not None
+
+
+def _marked_blocks(text, nl):
+    """[(start, end)] of 0.1.0 marked blocks: each marker alone on its own line.
+    A begin marker without a matching end marker is not a block."""
+    blocks, pos = [], 0
+    begin_re = re.compile(r"(?m)^" + re.escape(MD_BEGIN) + r"[ \t]*(?=\r?\n|\Z)")
+    end_re = re.compile(r"(?m)^" + re.escape(MD_END) + r"[ \t]*(?=\r?\n|\Z)")
+    while True:
+        b = begin_re.search(text, pos)
+        if not b:
+            return blocks
+        e = end_re.search(text, b.end())
+        nb = begin_re.search(text, b.end())
+        if not e or (nb and nb.start() < e.start()):
+            pos = b.end()
+            continue
+        stop = e.end() + (len(nl) if text.startswith(nl, e.end()) else 0)
+        blocks.append((b.start(), stop, text[b.end():e.start()]))
+        pos = stop
 
 
 def md_clean(text):
     """Remove this package's guidance from a CLAUDE.md / AGENTS.md text.
     Returns (new_text, removed, kept): removed lists what was taken out; kept lists
-    marked blocks left alone because their content is not a known text."""
+    marked blocks left alone because their content is not exactly a known text.
+    Line endings are kept (LF or CRLF, matching the file)."""
+    nl = "\r\n" if "\r\n" in text else "\n"
+    known = [g.strip().replace("\n", nl) for g in LEGACY_GUIDANCE]
     removed, kept = [], []
-    known = {g.strip() for g in LEGACY_GUIDANCE}
-    pos = 0
     while True:
-        b = text.find(MD_BEGIN, pos)
-        if b < 0:
-            break
-        e = text.find(MD_END, b)
-        if e < 0:
-            kept.append("marked block without end marker")
-            break
-        inner = text[b + len(MD_BEGIN):e].strip()
-        if inner and all(part.strip() in known for part in _split_known(inner)):
-            text = _cut(text, b, e + len(MD_END))
-            removed.append("marked block")
-            pos = 0
+        for b, e, inner in _marked_blocks(text, nl):
+            if _is_known(inner.strip(), known, nl):
+                text = _cut(text, b, e, nl)
+                removed.append("marked block")
+                break
         else:
-            kept.append("marked block with changed content")
-            pos = e + len(MD_END)
-    for guidance in LEGACY_GUIDANCE:
-        g = guidance.strip()
+            break
+    kept_ranges = [(b, e) for b, e, _ in _marked_blocks(text, nl)]
+    kept += ["marked block with changed content"] * len(kept_ranges)
+    for g in known:
         pos = 0
         while True:
             i = text.find(g, pos)
             if i < 0:
                 break
-            if _standalone(text, i, i + len(g)):
-                text = _cut(text, i, i + len(g))
+            inside = any(b <= i < e for b, e in kept_ranges)
+            if not inside and _standalone(text, i, i + len(g), nl):
+                text = _cut(text, i, i + len(g), nl)
                 removed.append(g.splitlines()[0])
+                kept_ranges = [(b, e) for b, e, _ in _marked_blocks(text, nl)]
                 pos = 0
             else:
                 pos = i + 1
     return text, removed, kept
 
 
-def _split_known(inner):
-    """Split the content of a 0.1.0 marked block into the known texts it joined."""
-    parts, rest = [], inner
+def _is_known(inner, known, nl):
+    """Is the content of a marked block exactly one or more known texts joined by
+    blank lines (as 0.1.0 wrote them)?"""
+    rest = inner
     while rest:
-        for g in sorted((g.strip() for g in LEGACY_GUIDANCE), key=len, reverse=True):
-            if rest.startswith(g) and (len(rest) == len(g) or rest[len(g):].startswith("\n\n")):
-                parts.append(g)
-                rest = rest[len(g):].lstrip("\n")
+        for g in sorted(known, key=len, reverse=True):
+            if rest.startswith(g) and (len(rest) == len(g) or rest[len(g):].startswith(nl + nl)):
+                rest = rest[len(g):].lstrip("\r\n")
                 break
         else:
-            return [rest]  # unknown content: not a known text
-    return parts
+            return False
+    return bool(inner)
 
 
 def guidance_files(claude, homes):
@@ -654,11 +688,11 @@ def apply(args, install):
         for path in guidance_files(claude, homes):
             if not Path(path).exists():
                 continue
-            text, removed, kept = md_clean(Path(path).read_text())
+            text, removed, kept = md_clean(read_exact(path))
             writes.append((path, text))
             report["guidance"][str(path)] = {"removed": removed, "keptChanged": kept}
         for path, text in writes:
-            old = Path(path).read_text() if Path(path).exists() else None
+            old = read_exact(path) if Path(path).exists() else None
             if old == text or (old is None and not text):
                 continue
             backup.save(path)
@@ -727,7 +761,7 @@ def status(args):
     out["guidance"] = {}
     for path in guidance_files(claude, homes):
         if Path(path).exists():
-            _, removed, kept = md_clean(Path(path).read_text())
+            _, removed, kept = md_clean(read_exact(path))
             out["guidance"][str(path)] = (removed + kept) or "none"
             ok &= not (removed or kept)
     if homes:
