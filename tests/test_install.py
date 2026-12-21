@@ -1,0 +1,158 @@
+"""install.py against temporary homes.
+
+Requirements protected here: installing keeps every unrelated setting, replaces
+older registrations of the same guard instead of duplicating them, gives the
+same files when repeated, registers the guard at the stable installed path
+(not this checkout), and for Codex leaves the guard and the user's own hooks
+trusted (Codex silently skips untrusted hooks). The Codex test needs the real
+Codex binary because trust hashes come from it; it is skipped without one.
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+INSTALL = ROOT / "install.py"
+GUARD = "heroku-release-info-guard"
+LEGACY = "/Users/example/Projects/legacy-checkout/bin/" + GUARD
+UNSAFE = {"hook_event_name": "PreToolUse", "tool_name": "Bash",
+          "tool_input": {"command": "heroku releases:info v12 --app sentinel-demo-app"}}
+
+
+def codex_binary():
+    for candidate in (os.environ.get("AGENT_SAFETY_HOOKS_CODEX_BIN"),
+                      str(Path.home() / ".codex/packages/standalone/current/bin/codex")):
+        if candidate and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def run(*args):
+    proc = subprocess.run([sys.executable, str(INSTALL), *args], capture_output=True, text=True, timeout=300)
+    return proc
+
+
+def read(path):
+    return Path(path).read_text()
+
+
+class InstallTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="ash-test-"))
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.prefix = self.tmp / "share" / "agent-safety-hooks"
+        self.claude = self.tmp / ".claude"
+        self.claude.mkdir()
+        self.stable = str(self.prefix / "current" / "hooks" / GUARD)
+
+    def install(self, *extra, command="install"):
+        proc = run(command, "--prefix", str(self.prefix), "--claude-home", str(self.claude), *extra)
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        return proc
+
+    @unittest.skipIf(sys.version_info < (3, 11), "installer needs tomllib")
+    def test_claude_install_is_repeatable_and_keeps_other_settings(self):
+        settings = {
+            "permissions": {"allow": ["mcp__example__tool"]},
+            "model": "opus",
+            "hooks": {
+                "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": LEGACY}]}],
+                "Stop": [{"hooks": [{"type": "command", "command": "/opt/user/notify-done"}]}],
+            },
+        }
+        (self.claude / "settings.json").write_text(json.dumps(settings))
+        (self.claude / "CLAUDE.md").write_text("# Notes\n\nKeep answers short.\n")
+
+        self.install("--no-codex")
+        first = {f: read(self.claude / f) for f in ("settings.json", "CLAUDE.md")}
+        self.install("--no-codex")
+        self.assertEqual({f: read(self.claude / f) for f in first}, first, "second install changed the files")
+
+        data = json.loads(first["settings.json"])
+        self.assertEqual(data["hooks"]["PreToolUse"],
+                         [{"matcher": "Bash", "hooks": [{"type": "command", "command": self.stable}]}])
+        self.assertEqual({k: v for k, v in data.items() if k != "hooks"},
+                         {k: v for k, v in settings.items() if k != "hooks"})
+        self.assertEqual(data["hooks"]["Stop"], settings["hooks"]["Stop"])
+        self.assertTrue(first["CLAUDE.md"].startswith("# Notes\n\nKeep answers short.\n"))
+        self.assertEqual(first["CLAUDE.md"].count("## Heroku release inspection"), 1)
+
+        # The registered command is the installed copy, independent of this checkout, and it refuses.
+        manifest = json.loads(read(self.prefix / "install.json"))
+        self.assertEqual(manifest["version"], read(ROOT / "VERSION").strip())
+        self.assertEqual(os.readlink(self.prefix / "current"), "versions/" + manifest["version"])
+        hook = subprocess.run(["sh", "-c", self.stable], input=json.dumps(UNSAFE), capture_output=True, text=True)
+        decision = json.loads(hook.stdout)["hookSpecificOutput"]
+        self.assertEqual(decision["permissionDecision"], "deny")
+        self.assertIn("heroku releases:info v12 --app sentinel-demo-app --json | jq", decision["permissionDecisionReason"])
+
+        self.install("--no-codex", command="uninstall")
+        data = json.loads(read(self.claude / "settings.json"))
+        self.assertNotIn("PreToolUse", data["hooks"])
+        self.assertEqual(data["hooks"]["Stop"], settings["hooks"]["Stop"])
+        self.assertEqual(read(self.claude / "CLAUDE.md"), "# Notes\n\nKeep answers short.\n")
+
+    @unittest.skipIf(sys.version_info < (3, 11), "installer needs tomllib")
+    def test_handwritten_guidance_is_not_duplicated(self):
+        body = read(ROOT / "instructions" / "heroku-release-inspection.md")
+        (self.claude / "CLAUDE.md").write_text(body)
+        self.install("--no-codex")
+        self.assertEqual(read(self.claude / "CLAUDE.md"), body)
+
+    @unittest.skipIf(codex_binary() is None or sys.version_info < (3, 11), "needs the real Codex binary and Python 3.11+")
+    def test_codex_install_keeps_trust_and_settings_across_homes(self):
+        sys.path.insert(0, str(ROOT))
+        import install as ash
+        import tomllib
+
+        binary = codex_binary()
+        main, alt = self.tmp / ".codex", self.tmp / ".codex-failover" / "api"
+        main.mkdir()
+        alt.mkdir(parents=True)
+        config = main / "config.toml"
+        config.write_text(
+            'model = "gpt-5.5"\n\n[projects."/work/app"]\ntrust_level = "trusted"\n\n'
+            "# Guard; source: %s\n[[hooks.PreToolUse]]\nmatcher = \"Bash\"\n\n"
+            '[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "%s"\n\n'
+            '[[hooks.PreToolUse]]\nmatcher = "apply_patch"\n\n'
+            '[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "/opt/user/my-own-guard"\n' % (LEGACY, LEGACY)
+        )
+        (alt / "config.toml").symlink_to(config)
+        # Trust both existing hooks in both homes, as Codex would have recorded it.
+        state = []
+        for home in (main, alt):
+            for h in ash.codex_hooks_list(binary, home)[0]:
+                state.append('\n[hooks.state."%s"]\ntrusted_hash = "%s"\n' % (h["key"], h["currentHash"]))
+        config.write_text(read(config) + "".join(state))
+        before = tomllib.loads(read(config))
+
+        homes = ["--codex-home", str(main), "--codex-home", str(alt), "--codex-bin", binary, "--no-claude"]
+        self.install(*homes)
+        first = read(config)
+        self.install(*homes)
+        self.assertEqual(read(config), first, "second install changed config.toml")
+        self.assertTrue((alt / "config.toml").is_symlink())
+
+        after = tomllib.loads(first)
+        self.assertEqual({k: v for k, v in after.items() if k != "hooks"},
+                         {k: v for k, v in before.items() if k != "hooks"})
+        for home in (main, alt):
+            hooks = {h["command"]: h for h in ash.codex_hooks_list(binary, home)[0]}
+            self.assertEqual(set(hooks), {self.stable, "/opt/user/my-own-guard"})
+            self.assertEqual({h["trustStatus"] for h in hooks.values()}, {"trusted"})
+        self.assertEqual(run("status", "--prefix", str(self.prefix), *homes).returncode, 0)
+
+        self.install(*homes, command="uninstall")
+        for home in (main, alt):
+            hooks = ash.codex_hooks_list(binary, home)[0]
+            self.assertEqual([(h["command"], h["trustStatus"]) for h in hooks], [("/opt/user/my-own-guard", "trusted")])
+        self.assertNotIn(ash.TOML_BEGIN, read(config))
+
+
+if __name__ == "__main__":
+    unittest.main()
