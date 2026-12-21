@@ -1,24 +1,44 @@
 # agent-safety-hooks
 
-Hooks that stop common AI coding-agent mistakes before they run, for Claude Code
-and Codex. Each hook looks at a tool call the agent is about to make, refuses
-the dangerous form, and tells the agent the safe command to use instead. It never
-rewrites or runs anything itself.
+Coding agents repeat avoidable mistakes, such as running a command whose
+output leaks secrets into their own context. This project corrects such mistakes
+with targeted pre-execution hooks for Claude Code and Codex. A hook looks at the
+tool call the agent is about to make. If it matches a known mistake, the hook
+refuses the call before it runs and tells the agent why, plus a safe alternative
+to use instead. Any other call passes through untouched. The hooks never rewrite or run anything themselves.
 
-The package is **reactive only**. It puts no rule text in model context: nothing
-is added to `CLAUDE.md`, `AGENTS.md` or any other instruction file, so adding
-rules does not crowd every session with instructions that rarely apply. The
-agent sees the explanation and the safe alternative only at the moment a hook
-refuses a matching call.
+## Why reactive
+
+A rule written into `CLAUDE.md` or `AGENTS.md` takes up model context in every
+session, including the many sessions where it does not apply. With many rules,
+that crowds out instructions that matter. So this package puts **no rule text in
+model context**: the installer adds nothing to `CLAUDE.md`, `AGENTS.md` or any
+other instruction file. The agent gets the corrective guidance only at the moment
+it makes the matching mistake, in the hook's refusal. Rule documents in `docs/`
+are for people and are not installed.
 
 ## Hooks
+
+The project is not tied to one tool. The Heroku guard below is its first rule.
 
 - `hooks/heroku-release-info-guard` (PreToolUse, Bash): refuses
   `heroku releases:info` in its default text form and with `-s`/`--shell`. Both
   fetch and print every config var of the release (secrets) into the tool output.
   The refusal points to `heroku releases:info <release> --app <app> --json | jq '{id, version, status, created_at, updated_at}'`.
-  Rule documentation: `docs/heroku-release-inspection.md` (repository
-  documentation only; it is not installed into model context).
+  Rule documentation: `docs/heroku-release-inspection.md`.
+
+## Boundaries
+
+- One hook per observed mistake that has a clear safe alternative. This is not
+  a general command policy, sandbox or security framework.
+- A hook refuses and explains. It does not run a substitute command for the
+  agent.
+- In your configuration the installer changes only its own hook registrations
+  (and the Codex trust indices that shift with them, see step 4 below) and
+  removes guidance that 0.1.0 installed. Your other settings, hooks, trust and
+  instructions are kept. It does not override another tool's approval or hook
+  policy (see [OpenClaw-managed Codex homes](#openclaw-managed-codex-homes)).
+- Hooks see command text only; see [Limits](#limits).
 
 ## Install
 
@@ -49,7 +69,7 @@ Options:
 
 ### What install does
 
-1. Copies the hooks and the installer to
+1. Copies the hooks, the installer, `README.md`, `CHANGELOG.md` and `VERSION` to
    `~/.local/share/agent-safety-hooks/versions/<version>/`, writes `BUILD.json`
    (version, git commit, dirty flag) there, and switches the `current` symlink
    to it atomically. Hooks are registered by the stable path
@@ -167,29 +187,10 @@ not OpenClaw's own configuration (`openclaw.json`). The supported handling is:
 - Codex in `codex exec --json`: the refusal message reaches stderr and the
   rollout, not the stdout event stream.
 
-## Adding a hook for another common mistake
+## Contributing
 
-Add one when the mistake has been observed and has a clear safe alternative.
-
-1. `hooks/<name>`: an executable that reads the hook JSON on stdin. To refuse, print
-   `{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": "<what happened and the safe command>"}}`.
-   Otherwise print nothing and exit 0. The same output works for Claude Code and
-   Codex. Use only the Python standard library, compatible with 3.9. The
-   refusal is the only place the agent learns the rule, so make the reason
-   self-contained: what was refused, why, and the exact safe alternative.
-2. `tests/test_<name>.py`: run the real script through stdin and stdout, with
-   commands it must refuse and commands it must allow, including the safe
-   replacement.
-3. Optionally `docs/<topic>.md` to document the rule for people. It is not
-   installed.
-4. In `install.py`, add one line to `HOOKS` (event, matcher, script name). For an
-   event other than `PreToolUse`, also add its Codex key to `CODEX_EVENT_KEYS`
-   (Codex lists it in `hooks/list` keys, for example `post_tool_use`).
-5. Bump `VERSION`, add a `CHANGELOG.md` entry, open a PR, then tag the release
-   and run `./install.py install` from the tag.
-
-Each hook stays a separate script. Add shared code only once two hooks need the
-same thing.
+Contributor rules (when to add a hook, how to write its refusal, required
+tests, release steps) are in [AGENTS.md](AGENTS.md).
 
 ## Development
 
@@ -200,6 +201,6 @@ same thing.
 `--prefix`, `--claude-home` and every `--codex-home` explicitly, so no test can
 fall back to your real homes. When trying the installer by hand, do the same:
 `install`/`uninstall` without `--codex-home` act on `$CODEX_HOME` or `~/.codex`.
-Its Codex tests run only when a real Codex binary is available
+Its Codex trust tests run only when a real Codex binary is available
 (`AGENT_SAFETY_HOOKS_CODEX_BIN` or the standalone install), so CI covers the
 Claude side and the hooks.
