@@ -5,7 +5,8 @@ output leaks secrets into their own context. This project corrects such mistakes
 with targeted pre-execution hooks for Claude Code and Codex. A hook looks at the
 tool call the agent is about to make. If it matches a known mistake, the hook
 refuses the call before it runs and tells the agent why, plus a safe alternative
-to use instead. Any other call passes through untouched. The hooks never rewrite or run anything themselves.
+to use instead. Any other call passes through untouched. The hooks never
+rewrite or run anything themselves.
 
 ## Why reactive
 
@@ -47,7 +48,7 @@ the real `codex` binary.
 
     git clone https://github.com/malkovro/agent-safety-hooks.git
     cd agent-safety-hooks
-    git checkout v0.2.0            # or any tag
+    git checkout v0.2.1            # or any tag
     ./install.py install           # Claude in ~/.claude, Codex in $CODEX_HOME or ~/.codex
     ./install.py status            # installed version and per-runtime check; exit 1 if anything is off
 
@@ -182,6 +183,11 @@ not OpenClaw's own configuration (`openclaw.json`). The supported handling is:
 
 - Hooks see only the command text. A call hidden in a script file, `eval` or a
   variable-built command is not caught.
+- The other way round, the Heroku guard errs on the side of refusing: the
+  unsafe command text as a plain shell word (for example after `echo`, or in a
+  heredoc body) is refused too, and so is text inside backticks or `$(...)`,
+  even within quotes, and the argument of `sh -c`/`bash -c`. A quoted argument
+  without those (`git commit -m "..."`, `grep "..."`) is allowed.
 - Codex: changing a hook's `command` or `matcher` by hand makes it untrusted,
   and Codex skips it without a warning. Rerun `install` instead.
 - Codex in `codex exec --json`: the refusal message reaches stderr and the
