@@ -65,6 +65,10 @@ Options:
    Codex numbers trust by a group's position in the whole file, so hooks you
    append after the managed block are renumbered too when the block moves to
    the end (reinstall, upgrade) or is removed (uninstall).
+   When Codex records trust itself (its trust prompt or app-server config
+   write), it puts the new `[hooks.state."..."]` table next to the existing
+   ones, inside the managed block; the installer keeps every such table that
+   is not the guard's own trust and renumbers it like the others.
 5. Adds the guidance to `CLAUDE.md` and each `AGENTS.md` inside
    `<!-- agent-safety-hooks:begin/end -->` markers. If the same heading is
    already there, written by hand, it leaves it alone and adds no copy.

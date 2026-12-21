@@ -13,3 +13,5 @@
   and a failed reinstall of the same version puts the earlier installed copy back.
   Codex hooks the user appended after the managed block keep their trust through
   reinstall, upgrade and uninstall (their trust indices are renumbered).
+  Trust that Codex itself writes inside the managed block for the user's own
+  hooks is kept (and renumbered) too; only the guard's own entries are removed.

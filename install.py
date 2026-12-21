@@ -228,7 +228,21 @@ def codex_edit(config_path, homes, prefix, hashes, install):
             raise InstallError("%s: managed block has no end marker; fix it by hand" % config_path)
         e = b + lines[b:].index(TOML_END)
         block_idx = {i for i, n in enumerate(all_group_lines) if b < n < e}
-        lines = lines[:b] + lines[e + 1:]
+        # Codex's own config writer puts new [hooks.state."..."] tables next to the
+        # existing ones, i.e. inside this block. Keep every table in the block except
+        # the guard's groups and the guard's own trust entries.
+        inner = lines[b + 1:e]
+        salvaged = []
+        for s, t, name, _ in sections(inner):
+            if name == "hooks.PreToolUse" or name.startswith("hooks.PreToolUse."):
+                continue
+            m = STATE_HEADER.match(inner[s])
+            km = m and STATE_KEY.match(json.loads('"%s"' % m.group(1)))
+            if km and km.group(2) == "pre_tool_use" and int(km.group(3)) in block_idx \
+                    and os.path.realpath(km.group(1)) == real_config:
+                continue
+            salvaged += inner[s:t]
+        lines = lines[:b] + salvaged + lines[e + 1:]
         base = tomllib.loads("\n".join(lines) + "\n")
     else:
         base = old

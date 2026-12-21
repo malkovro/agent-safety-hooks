@@ -7,7 +7,8 @@ this checkout), and for Codex leaves the guard and the user's own hooks trusted
 (Codex silently skips untrusted hooks), keeps the trust of every home covered
 by an earlier install when a reinstall names fewer homes, keeps the trust of
 user hooks appended after the managed block through reinstall, upgrade and
-uninstall, and when a reinstall fails verification puts back exactly what was
+uninstall, including trust that Codex's own config writer records inside the
+managed block, and when a reinstall fails verification puts back exactly what was
 installed before. The Codex trust tests need the real Codex binary because
 trust hashes come from it; they are skipped without one.
 """
@@ -263,6 +264,120 @@ class InstallTest(unittest.TestCase):
                           '[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "/opt/user/last-guard"\n')
         trust_untrusted()
         users += ("/opt/user/last-guard",)
+        self.assertEqual(seen(), expect(self.stable, *users))
+        self.install(*homes, command="uninstall", installer=newer / "install.py")
+        self.assertNotIn(ash.TOML_BEGIN, read(config))
+        self.assertEqual(seen(), expect(*users))
+        self.assertTrue((alt / "config.toml").is_symlink())
+
+    @unittest.skipIf(CODEX_BIN is None or sys.version_info < (3, 11), "needs the real Codex binary and Python 3.11+")
+    def test_codex_recorded_trust_inside_managed_block_survives(self):
+        # Codex's own config writer (app-server config/value/write, the writer behind
+        # its trust prompt) puts a new [hooks.state."..."] table next to the existing
+        # ones, which are inside the managed block. Reinstall, upgrade and uninstall
+        # must keep those user entries and renumber them, removing only the guard's.
+        sys.path.insert(0, str(ROOT))
+        import install as ash
+
+        binary = CODEX_BIN
+        main, alt = self.tmp / ".codex", self.tmp / ".codex-failover" / "api"
+        main.mkdir()
+        alt.mkdir(parents=True)
+        config = main / "config.toml"
+        config.write_text('model = "gpt-5.5"\n\n[[hooks.PreToolUse]]\nmatcher = "apply_patch"\n\n'
+                          '[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "/opt/user/my-own-guard"\n')
+        (alt / "config.toml").symlink_to(config)
+
+        def codex_write(home, key_path, value):
+            proc = subprocess.Popen([binary, "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL, text=True, cwd=str(home),
+                                    env=dict(os.environ, CODEX_HOME=str(home)))
+            try:
+                for msg in ({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "t", "version": "1"}}},
+                            {"method": "initialized"},
+                            {"id": 2, "method": "config/value/write",
+                             "params": {"keyPath": key_path, "value": value, "mergeStrategy": "upsert"}}):
+                    proc.stdin.write(json.dumps(msg) + "\n")
+                    proc.stdin.flush()
+                for line in proc.stdout:
+                    try:
+                        msg = json.loads(line)
+                    except ValueError:
+                        continue
+                    if msg.get("id") == 2:
+                        self.assertNotIn("error", msg)
+                        return
+                self.fail("codex app-server exited before answering")
+            finally:
+                proc.kill()
+                proc.wait()
+                proc.stdin.close()
+                proc.stdout.close()
+
+        def codex_trusts_untrusted():
+            for home in (main, alt):
+                for h in ash.codex_hooks_list(binary, home)[0]:
+                    if h["trustStatus"] != "trusted":
+                        codex_write(home, "hooks.state.%s.trusted_hash" % json.dumps(h["key"]), h["currentHash"])
+
+        def add_hook(command, above_block=False):
+            group = ('\n[[hooks.PreToolUse]]\nmatcher = "Bash"\n\n'
+                     '[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "%s"\n' % command)
+            text = read(config)
+            if above_block:
+                b = text.index(ash.TOML_BEGIN)
+                text = text[:b] + group.lstrip("\n") + "\n" + text[b:]
+            else:
+                text += group
+            config.write_text(text)
+
+        def block_text():
+            text = read(config)
+            return text[text.index(ash.TOML_BEGIN):text.index(ash.TOML_END)]
+
+        def seen():
+            return {str(home): sorted((h["command"], h["trustStatus"]) for h in ash.codex_hooks_list(binary, home)[0])
+                    for home in (main, alt)}
+
+        def expect(*commands):
+            return {str(home): sorted((c, "trusted") for c in commands) for home in (main, alt)}
+
+        codex_trusts_untrusted()
+        homes = ["--codex-home", str(main), "--codex-home", str(alt), "--codex-bin", binary, "--no-claude"]
+        self.install(*homes)
+        users = ("/opt/user/my-own-guard",)
+        self.assertEqual(seen(), expect(self.stable, *users))
+
+        # Reinstall of the same version: one user hook after the block, one inserted above it.
+        add_hook("/opt/user/late-guard")
+        add_hook("/opt/user/early-guard", above_block=True)
+        codex_trusts_untrusted()
+        users += ("/opt/user/late-guard", "/opt/user/early-guard")
+        self.assertIn("pre_tool_use:3:0", block_text(), "Codex did not write the user's trust inside the block")
+        self.assertTrue((alt / "config.toml").is_symlink())
+        self.install(*homes)
+        self.assertEqual(seen(), expect(self.stable, *users))
+        settled = read(config)
+        self.install(*homes)
+        self.assertEqual(read(config), settled, "repeated install changed config.toml")
+
+        # Upgrade from another checkout.
+        add_hook("/opt/user/later-guard")
+        codex_trusts_untrusted()
+        users += ("/opt/user/later-guard",)
+        self.assertIn("pre_tool_use:4:0", block_text())
+        newer = self.tmp / "newer-checkout"
+        shutil.copytree(ROOT, newer, ignore=shutil.ignore_patterns(".git", "__pycache__"))
+        (newer / "VERSION").write_text("99.0.0-test\n")
+        self.install(*homes, installer=newer / "install.py")
+        self.assertEqual(os.readlink(self.prefix / "current"), "versions/99.0.0-test")
+        self.assertEqual(seen(), expect(self.stable, *users))
+
+        # Uninstall.
+        add_hook("/opt/user/last-guard")
+        codex_trusts_untrusted()
+        users += ("/opt/user/last-guard",)
+        self.assertIn("pre_tool_use:5:0", block_text())
         self.assertEqual(seen(), expect(self.stable, *users))
         self.install(*homes, command="uninstall", installer=newer / "install.py")
         self.assertNotIn(ash.TOML_BEGIN, read(config))
