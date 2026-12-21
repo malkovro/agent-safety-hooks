@@ -5,8 +5,9 @@
 - Documentation only; hooks and installer behavior are unchanged from 0.2.0.
 - README states the project's purpose (targeted pre-execution hooks for common
   agent mistakes) and why it is reactive, with the Heroku guard as its first
-  rule. Limits now note that the guard also refuses the unsafe text as a plain
-  shell word (for example after `echo`).
+  rule. Limits now note where the guard errs on the side of refusing: the unsafe
+  text as a plain shell word (for example after `echo`), inside backticks or
+  `$(...)`, or as the argument of `sh -c`.
 - New `AGENTS.md` with contributor rules. It is repository documentation and is
   not part of the installed copy.
 

@@ -5,7 +5,8 @@ output leaks secrets into their own context. This project corrects such mistakes
 with targeted pre-execution hooks for Claude Code and Codex. A hook looks at the
 tool call the agent is about to make. If it matches a known mistake, the hook
 refuses the call before it runs and tells the agent why, plus a safe alternative
-to use instead. Any other call passes through untouched. The hooks never rewrite or run anything themselves.
+to use instead. Any other call passes through untouched. The hooks never
+rewrite or run anything themselves.
 
 ## Why reactive
 
@@ -184,8 +185,9 @@ not OpenClaw's own configuration (`openclaw.json`). The supported handling is:
   variable-built command is not caught.
 - The other way round, the Heroku guard errs on the side of refusing: the
   unsafe command text as a plain shell word (for example after `echo`, or in a
-  heredoc body) is refused too. Inside a quoted argument (`git commit -m "..."`,
-  `grep "..."`) it is allowed.
+  heredoc body) is refused too, and so is text inside backticks or `$(...)`,
+  even within quotes, and the argument of `sh -c`/`bash -c`. A quoted argument
+  without those (`git commit -m "..."`, `grep "..."`) is allowed.
 - Codex: changing a hook's `command` or `matcher` by hand makes it untrusted,
   and Codex skips it without a warning. Rerun `install` instead.
 - Codex in `codex exec --json`: the refusal message reaches stderr and the
