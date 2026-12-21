@@ -5,22 +5,29 @@ and Codex. Each hook looks at a tool call the agent is about to make, refuses
 the dangerous form, and tells the agent the safe command to use instead. It never
 rewrites or runs anything itself.
 
+The package is **reactive only**. It puts no rule text in model context: nothing
+is added to `CLAUDE.md`, `AGENTS.md` or any other instruction file, so adding
+rules does not crowd every session with instructions that rarely apply. The
+agent sees the explanation and the safe alternative only at the moment a hook
+refuses a matching call.
+
 ## Hooks
 
 - `hooks/heroku-release-info-guard` (PreToolUse, Bash): refuses
   `heroku releases:info` in its default text form and with `-s`/`--shell`. Both
   fetch and print every config var of the release (secrets) into the tool output.
-  It points to `heroku releases:info <release> --app <app> --json | jq '{id, version, status, created_at, updated_at}'`.
-  Guidance: `instructions/heroku-release-inspection.md`.
+  The refusal points to `heroku releases:info <release> --app <app> --json | jq '{id, version, status, created_at, updated_at}'`.
+  Rule documentation: `docs/heroku-release-inspection.md` (repository
+  documentation only; it is not installed into model context).
 
 ## Install
 
 Needs `python3` 3.11+ for the installer (the hooks run on 3.9+) and, for Codex,
 the real `codex` binary.
 
-    git clone git@github.com:malkovro/agent-safety-hooks.git
+    git clone https://github.com/malkovro/agent-safety-hooks.git
     cd agent-safety-hooks
-    git checkout v0.1.0            # or any tag
+    git checkout v0.2.0            # or any tag
     ./install.py install           # Claude in ~/.claude, Codex in $CODEX_HOME or ~/.codex
     ./install.py status            # installed version and per-runtime check; exit 1 if anything is off
 
@@ -42,7 +49,7 @@ Options:
 
 ### What install does
 
-1. Copies the hooks, guidance and installer to
+1. Copies the hooks and the installer to
    `~/.local/share/agent-safety-hooks/versions/<version>/`, writes `BUILD.json`
    (version, git commit, dirty flag) there, and switches the `current` symlink
    to it atomically. Hooks are registered by the stable path
@@ -69,9 +76,8 @@ Options:
    write), it puts the new `[hooks.state."..."]` table next to the existing
    ones, inside the managed block; the installer keeps every such table that
    is not the guard's own trust and renumbers it like the others.
-5. Adds the guidance to `CLAUDE.md` and each `AGENTS.md` inside
-   `<!-- agent-safety-hooks:begin/end -->` markers. If the same heading is
-   already there, written by hand, it leaves it alone and adds no copy.
+5. Removes guidance that version 0.1.0 placed in `CLAUDE.md` and each
+   `AGENTS.md` (see [Upgrading from 0.1.0](#upgrading-from-010)). It adds none.
 6. Checks the result, using `hooks/list` for Codex: exactly one registration
    per hook, at the stable path, and trusted. If any check fails, it restores the
    backups, the previous `current` and, when the same version was reinstalled,
@@ -81,7 +87,57 @@ Options:
    commit, previous version, hook commands, targets and every backup directory so far.
 
 Running `install` again is safe. It gives the same result, without duplicate
-entries.
+entries, and never adds text to an instruction file.
+
+### Upgrading from 0.1.0
+
+Version 0.1.0 also copied each rule's guidance into `~/.claude/CLAUDE.md` and
+`<codex home>/AGENTS.md`. From 0.2.0 on, `install` and `uninstall` remove that
+guidance, and only that guidance:
+
+- a `<!-- agent-safety-hooks:begin ... -->` / `<!-- agent-safety-hooks:end -->`
+  block (each marker alone on its line) whose content is exactly the text 0.1.0
+  installed;
+- the same text written without the markers, when it is a whole section: start
+  of file or a blank line before it, and after it the end of the file or the
+  next `#`/`##` heading. If your own text continues under that heading, the
+  section is not touched.
+
+Everything else in those files is kept byte for byte (LF or CRLF line endings
+included), apart from the line breaks where the removed block was. A marked
+block whose content was changed by hand is left in place, including any 0.1.0
+text inside it, and reported (`keptChanged`), as is a begin marker whose end
+marker is missing; `status` then reports it under
+`guidance` and is not ok until you remove it yourself. A file that held nothing
+but the old guidance is left empty rather than deleted, so symlinks to it (for
+example a failover home's `AGENTS.md`) keep working. Rerun `install` once per
+machine with every Codex home of the earlier install; they are read from
+`install.json` automatically.
+
+Sessions already running keep the instructions they started with; new sessions
+no longer load them.
+
+### OpenClaw-managed Codex homes
+
+OpenClaw's Codex harness runs Codex with a per-agent home
+(`~/.openclaw/agents/<agent>/agent/codex-home` with the default
+`appServer.homeScope: "agent"`). Its `config.toml` is native Codex
+configuration, which OpenClaw edits only in place through Codex itself; it is
+not OpenClaw's own configuration (`openclaw.json`). The supported handling is:
+
+- Cover it like any other Codex home: `./install.py install --codex-home ~/.openclaw/agents/<agent>/agent/codex-home`.
+  `install.json` remembers it for later installs, `status` checks it with
+  `hooks/list`, and `install` removes 0.1.0 guidance from its `AGENTS.md`.
+- The installer writes only its marked block (hook plus Codex trust) in that
+  file's user layer and touches nothing outside `hooks`. It never edits
+  `openclaw.json`, OpenClaw's tool policy, approvals, sandbox or model settings,
+  and needs no OpenClaw approval to be bypassed.
+- Turns in which OpenClaw turns native Codex hooks off by its own policy are
+  not covered by this package. The installer does not try to re-enable hooks
+  or change that policy; see OpenClaw's Codex harness documentation for which
+  turns those are.
+- With `homeScope: "user"`, OpenClaw uses the native `~/.codex` home, which the
+  default install already covers.
 
 ### Installed version
 
@@ -98,15 +154,14 @@ entries.
   Codex trust covers the hook entry, not the script contents, so this needs no
   re-trust.
 - Remove: `./install.py uninstall`, which also covers every Codex home listed
-  in `install.json`. It removes the registrations, their trust entries and the
-  marked guidance blocks, and keeps `versions/` and `backups/`.
+  in `install.json`. It removes the registrations, their trust entries and any
+  0.1.0 guidance, and keeps `versions/` and `backups/`.
 - By hand: copy the files listed in `backups/<timestamp>/files.json` back.
 
 ## Limits
 
 - Hooks see only the command text. A call hidden in a script file, `eval` or a
-  variable-built command is not caught, which is why the guidance text is
-  installed too.
+  variable-built command is not caught.
 - Codex: changing a hook's `command` or `matcher` by hand makes it untrusted,
   and Codex skips it without a warning. Rerun `install` instead.
 - Codex in `codex exec --json`: the refusal message reaches stderr and the
@@ -119,16 +174,17 @@ Add one when the mistake has been observed and has a clear safe alternative.
 1. `hooks/<name>`: an executable that reads the hook JSON on stdin. To refuse, print
    `{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": "<what happened and the safe command>"}}`.
    Otherwise print nothing and exit 0. The same output works for Claude Code and
-   Codex. Use only the Python standard library, compatible with 3.9.
+   Codex. Use only the Python standard library, compatible with 3.9. The
+   refusal is the only place the agent learns the rule, so make the reason
+   self-contained: what was refused, why, and the exact safe alternative.
 2. `tests/test_<name>.py`: run the real script through stdin and stdout, with
    commands it must refuse and commands it must allow, including the safe
    replacement.
-3. `instructions/<topic>.md`: start with a `## ` heading and state the unsafe
-   form and the safe one.
-4. In `install.py`, add one line to `HOOKS` (event, matcher, script name) and
-   one to `INSTRUCTIONS`. For an event other than `PreToolUse`, also add its
-   Codex key to `CODEX_EVENT_KEYS` (Codex lists it in `hooks/list` keys, for
-   example `post_tool_use`).
+3. Optionally `docs/<topic>.md` to document the rule for people. It is not
+   installed.
+4. In `install.py`, add one line to `HOOKS` (event, matcher, script name). For an
+   event other than `PreToolUse`, also add its Codex key to `CODEX_EVENT_KEYS`
+   (Codex lists it in `hooks/list` keys, for example `post_tool_use`).
 5. Bump `VERSION`, add a `CHANGELOG.md` entry, open a PR, then tag the release
    and run `./install.py install` from the tag.
 

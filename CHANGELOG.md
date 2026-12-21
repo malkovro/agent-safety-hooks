@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.0
+
+- Reactive only: the installer no longer copies rule guidance into `CLAUDE.md` or
+  `AGENTS.md`. The agent gets the explanation and the safe alternative only in the
+  hook's refusal, which now also says not to work around the check.
+- `install` and `uninstall` remove the guidance 0.1.0 installed (its marked block,
+  or the same text without markers when it stands as a whole block) and nothing
+  else; a marked block edited by hand is kept and reported. `status` reports any
+  package guidance left in those files and is not ok while some remains.
+- Rule Markdown moved from `instructions/` to `docs/` and is no longer part of the
+  installed copy.
+- README: upgrade notes and the supported handling of OpenClaw-managed Codex homes.
+
 ## 0.1.0
 
 - First release. One guard: `heroku-release-info-guard` refuses `heroku releases:info`
