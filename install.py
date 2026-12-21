@@ -213,16 +213,26 @@ def codex_edit(config_path, homes, prefix, hashes, install):
     lines = text.splitlines()
     real_config = os.path.realpath(config_path)
 
+    # Codex keys trust by a group's index in the file as it is now, managed block
+    # included. orig_of[i] is that index for the i-th group left outside the block.
+    all_group_lines = [s[0] for s in sections(lines) if s[3] and s[2] == "hooks.PreToolUse"]
+    if len(all_group_lines) != len((old.get("hooks") or {}).get("PreToolUse") or []):
+        raise InstallError(
+            "%s: hooks.PreToolUse is not written as [[hooks.PreToolUse]] tables only; edit it by hand" % config_path
+        )
+    block_idx = set()
     # Drop the previous managed block.
     if TOML_BEGIN in lines:
         b = lines.index(TOML_BEGIN)
         if TOML_END not in lines[b:]:
             raise InstallError("%s: managed block has no end marker; fix it by hand" % config_path)
         e = b + lines[b:].index(TOML_END)
+        block_idx = {i for i, n in enumerate(all_group_lines) if b < n < e}
         lines = lines[:b] + lines[e + 1:]
         base = tomllib.loads("\n".join(lines) + "\n")
     else:
         base = old
+    orig_of = [i for i in range(len(all_group_lines)) if i not in block_idx]
 
     groups = (base.get("hooks") or {}).get("PreToolUse") or []
     secs = sections(lines)
@@ -256,8 +266,12 @@ def codex_edit(config_path, homes, prefix, hashes, install):
             drop.add(j)
             j -= 1
 
+    # Trust keys outside the block use original indices; the managed block's own
+    # groups are removed too, so groups appended after it move up as well.
+    removed_orig = block_idx | {orig_of[i] for i in removed_idx}
+
     def shift(i):
-        return i - sum(1 for r in removed_idx if r < i)
+        return i - sum(1 for r in removed_orig if r < i)
 
     rekeyed = {}
     for s in secs:
@@ -269,7 +283,7 @@ def codex_edit(config_path, homes, prefix, hashes, install):
         if not km or km.group(2) != "pre_tool_use" or os.path.realpath(km.group(1)) != real_config:
             continue
         i = int(km.group(3))
-        if i in removed_idx:
+        if i in removed_orig:
             drop.update(range(s[0], s[1]))
         elif shift(i) != i:
             new_key = "%s:pre_tool_use:%d:%s" % (km.group(1), shift(i), km.group(4))
@@ -299,7 +313,10 @@ def codex_edit(config_path, homes, prefix, hashes, install):
     new_text = "\n".join(kept) + "\n" if kept else ""
 
     # Everything outside hooks must be untouched, and hooks must change exactly as intended.
-    new = tomllib.loads(new_text)
+    try:
+        new = tomllib.loads(new_text)
+    except tomllib.TOMLDecodeError as exc:
+        raise InstallError("%s: refusing to write, the result would not parse (%s); edit hooks by hand" % (config_path, exc))
     if strip_hooks(new) != strip_hooks(old):
         raise InstallError("%s: refusing to write, non-hook settings would change" % config_path)
     old_hooks, new_hooks = dict(old.get("hooks") or {}), dict(new.get("hooks") or {})

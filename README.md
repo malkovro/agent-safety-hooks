@@ -62,6 +62,9 @@ Options:
    its trust in one atomic write. If removing an older group moves your own
    hooks to a new position, their trust entries are renumbered to match. The
    installer refuses to write if any setting outside `hooks` would change.
+   Codex numbers trust by a group's position in the whole file, so hooks you
+   append after the managed block are renumbered too when the block moves to
+   the end (reinstall, upgrade) or is removed (uninstall).
 5. Adds the guidance to `CLAUDE.md` and each `AGENTS.md` inside
    `<!-- agent-safety-hooks:begin/end -->` markers. If the same heading is
    already there, written by hand, it leaves it alone and adds no copy.
@@ -132,6 +135,11 @@ same thing.
 
     python3 -m unittest discover -s tests -v
 
-`tests/test_install.py` installs into temporary homes. Its Codex test runs only
-when a real Codex binary is available (`AGENT_SAFETY_HOOKS_CODEX_BIN` or the
-standalone install), so CI covers the Claude side and the hooks.
+`tests/test_install.py` installs into temporary homes. Each test points `HOME`,
+`CODEX_HOME` and `CLAUDE_CONFIG_DIR` into its temporary directory and passes
+`--prefix`, `--claude-home` and every `--codex-home` explicitly, so no test can
+fall back to your real homes. When trying the installer by hand, do the same:
+`install`/`uninstall` without `--codex-home` act on `$CODEX_HOME` or `~/.codex`.
+Its Codex tests run only when a real Codex binary is available
+(`AGENT_SAFETY_HOOKS_CODEX_BIN` or the standalone install), so CI covers the
+Claude side and the hooks.

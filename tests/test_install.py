@@ -2,13 +2,14 @@
 
 Requirements protected here: installing keeps every unrelated setting, replaces
 older registrations of the same guard instead of duplicating them, gives the
-same files when repeated, registers the guard at the stable installed path
-(not this checkout), and for Codex leaves the guard and the user's own hooks
-trusted (Codex silently skips untrusted hooks), keeps the trust of every home
-covered by an earlier install when a reinstall names fewer homes, and when a
-reinstall fails verification puts back exactly what was installed before. The
-Codex trust tests need the real Codex binary because trust hashes come from it;
-they are skipped without one.
+same files when repeated, registers the guard at the stable installed path (not
+this checkout), and for Codex leaves the guard and the user's own hooks trusted
+(Codex silently skips untrusted hooks), keeps the trust of every home covered
+by an earlier install when a reinstall names fewer homes, keeps the trust of
+user hooks appended after the managed block through reinstall, upgrade and
+uninstall, and when a reinstall fails verification puts back exactly what was
+installed before. The Codex trust tests need the real Codex binary because
+trust hashes come from it; they are skipped without one.
 """
 import json
 import os
@@ -18,6 +19,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 INSTALL = ROOT / "install.py"
@@ -35,8 +37,14 @@ def codex_binary():
     return None
 
 
-def run(*args):
-    proc = subprocess.run([sys.executable, str(INSTALL), *args], capture_output=True, text=True, timeout=300)
+# Located once, before setUp points HOME at a temporary directory.
+CODEX_BIN = codex_binary()
+
+
+def run(*args, installer=INSTALL):
+    # os.environ is patched in setUp: HOME, CODEX_HOME and CLAUDE_CONFIG_DIR point
+    # into the test's temporary directory, so no default can reach a real home.
+    proc = subprocess.run([sys.executable, str(installer), *args], capture_output=True, text=True, timeout=300)
     return proc
 
 
@@ -48,13 +56,19 @@ class InstallTest(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="ash-test-"))
         self.addCleanup(shutil.rmtree, self.tmp)
+        # Every default the installer could fall back to stays inside self.tmp.
+        isolated = {"HOME": str(self.tmp / "home"), "CODEX_HOME": str(self.tmp / "default-codex-home"),
+                    "CLAUDE_CONFIG_DIR": str(self.tmp / "default-claude-home")}
+        patcher = mock.patch.dict(os.environ, isolated)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.prefix = self.tmp / "share" / "agent-safety-hooks"
         self.claude = self.tmp / ".claude"
         self.claude.mkdir()
         self.stable = str(self.prefix / "current" / "hooks" / GUARD)
 
-    def install(self, *extra, command="install"):
-        proc = run(command, "--prefix", str(self.prefix), "--claude-home", str(self.claude), *extra)
+    def install(self, *extra, command="install", installer=INSTALL):
+        proc = run(command, "--prefix", str(self.prefix), "--claude-home", str(self.claude), *extra, installer=installer)
         self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
         return proc
 
@@ -107,13 +121,13 @@ class InstallTest(unittest.TestCase):
         self.install("--no-codex")
         self.assertEqual(read(self.claude / "CLAUDE.md"), body)
 
-    @unittest.skipIf(codex_binary() is None or sys.version_info < (3, 11), "needs the real Codex binary and Python 3.11+")
+    @unittest.skipIf(CODEX_BIN is None or sys.version_info < (3, 11), "needs the real Codex binary and Python 3.11+")
     def test_codex_install_keeps_trust_and_settings_across_homes(self):
         sys.path.insert(0, str(ROOT))
         import install as ash
         import tomllib
 
-        binary = codex_binary()
+        binary = CODEX_BIN
         main, alt = self.tmp / ".codex", self.tmp / ".codex-failover" / "api"
         main.mkdir()
         alt.mkdir(parents=True)
@@ -156,12 +170,12 @@ class InstallTest(unittest.TestCase):
             self.assertEqual([(h["command"], h["trustStatus"]) for h in hooks], [("/opt/user/my-own-guard", "trusted")])
         self.assertNotIn(ash.TOML_BEGIN, read(config))
 
-    @unittest.skipIf(codex_binary() is None or sys.version_info < (3, 11), "needs the real Codex binary and Python 3.11+")
+    @unittest.skipIf(CODEX_BIN is None or sys.version_info < (3, 11), "needs the real Codex binary and Python 3.11+")
     def test_codex_reinstall_with_fewer_homes_keeps_trust_of_earlier_homes(self):
         sys.path.insert(0, str(ROOT))
         import install as ash
 
-        binary = codex_binary()
+        binary = CODEX_BIN
         main, alt = self.tmp / ".codex", self.tmp / ".codex-failover" / "api"
         main.mkdir()
         alt.mkdir(parents=True)
@@ -182,6 +196,78 @@ class InstallTest(unittest.TestCase):
         status = run("status", "--prefix", str(self.prefix), "--codex-home", str(main), "--codex-bin", binary, "--no-claude")
         self.assertEqual(status.returncode, 0, status.stdout + status.stderr)
         self.assertIn(str(alt), json.loads(status.stdout)["codex"])
+
+    @unittest.skipIf(CODEX_BIN is None or sys.version_info < (3, 11), "needs the real Codex binary and Python 3.11+")
+    def test_codex_user_hook_appended_after_managed_block_keeps_trust(self):
+        # Appending is the normal way to add a hook, so a user group can sit after
+        # the managed block. Codex keys trust by group index; reinstall, upgrade and
+        # uninstall must renumber it, never collide with it or orphan it.
+        sys.path.insert(0, str(ROOT))
+        import install as ash
+
+        binary = CODEX_BIN
+        main, alt = self.tmp / ".codex", self.tmp / ".codex-failover" / "api"
+        main.mkdir()
+        alt.mkdir(parents=True)
+        config = main / "config.toml"
+        config.write_text('model = "gpt-5.5"\n\n[[hooks.PreToolUse]]\nmatcher = "apply_patch"\n\n'
+                          '[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "/opt/user/my-own-guard"\n')
+        (alt / "config.toml").symlink_to(config)
+
+        def trust_untrusted():
+            state = ""
+            for home in (main, alt):
+                for h in ash.codex_hooks_list(binary, home)[0]:
+                    if h["trustStatus"] != "trusted":
+                        state += '\n[hooks.state."%s"]\ntrusted_hash = "%s"\n' % (h["key"], h["currentHash"])
+            config.write_text(read(config) + state)
+
+        def seen():
+            return {str(home): sorted((h["command"], h["trustStatus"]) for h in ash.codex_hooks_list(binary, home)[0])
+                    for home in (main, alt)}
+
+        def expect(*commands):
+            return {str(home): sorted((c, "trusted") for c in commands) for home in (main, alt)}
+
+        trust_untrusted()
+        homes = ["--codex-home", str(main), "--codex-home", str(alt), "--codex-bin", binary, "--no-claude"]
+        self.install(*homes)
+        config.write_text(read(config) + '\n[[hooks.PreToolUse]]\nmatcher = "Bash"\n\n'
+                          '[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "/opt/user/late-guard"\n')
+        trust_untrusted()
+        users = ("/opt/user/my-own-guard", "/opt/user/late-guard")
+        self.assertEqual(seen(), expect(self.stable, *users))
+
+        # Reinstall of the same version (late-guard is the group after the block).
+        self.install(*homes)
+        self.assertEqual(seen(), expect(self.stable, *users))
+        settled = read(config)
+        self.install(*homes)
+        self.assertEqual(read(config), settled, "repeated install changed config.toml")
+
+        # Upgrade: a newer version from another checkout, with a user hook again after the block.
+        config.write_text(read(config) + '\n[[hooks.PreToolUse]]\nmatcher = "Bash"\n\n'
+                          '[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "/opt/user/later-guard"\n')
+        trust_untrusted()
+        users += ("/opt/user/later-guard",)
+        newer = self.tmp / "newer-checkout"
+        shutil.copytree(ROOT, newer, ignore=shutil.ignore_patterns(".git", "__pycache__"))
+        (newer / "VERSION").write_text("99.0.0-test\n")
+        self.install(*homes, installer=newer / "install.py")
+        self.assertEqual(os.readlink(self.prefix / "current"), "versions/99.0.0-test")
+        self.assertEqual(seen(), expect(self.stable, *users))
+
+        # Uninstall with a user hook after the block (the upgrade moved the block last).
+        self.assertTrue(read(config).rstrip().endswith(ash.TOML_END))
+        config.write_text(read(config) + '\n[[hooks.PreToolUse]]\nmatcher = "Bash"\n\n'
+                          '[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "/opt/user/last-guard"\n')
+        trust_untrusted()
+        users += ("/opt/user/last-guard",)
+        self.assertEqual(seen(), expect(self.stable, *users))
+        self.install(*homes, command="uninstall", installer=newer / "install.py")
+        self.assertNotIn(ash.TOML_BEGIN, read(config))
+        self.assertEqual(seen(), expect(*users))
+        self.assertTrue((alt / "config.toml").is_symlink())
 
     @unittest.skipIf(sys.version_info < (3, 11), "installer needs tomllib")
     def test_failed_reinstall_of_same_version_restores_previous_installation(self):

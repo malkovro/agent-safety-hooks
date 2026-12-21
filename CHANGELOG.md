@@ -11,3 +11,5 @@
   changes, adopts older registrations of the same guard instead of duplicating them.
   A reinstall keeps covering (and trusting) every Codex home of the earlier install,
   and a failed reinstall of the same version puts the earlier installed copy back.
+  Codex hooks the user appended after the managed block keep their trust through
+  reinstall, upgrade and uninstall (their trust indices are renumbered).
