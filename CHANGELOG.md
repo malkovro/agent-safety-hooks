@@ -9,3 +9,5 @@
   Claude Code (`settings.json`) and Codex (`config.toml` plus hook trust), with the
   matching guidance in `CLAUDE.md` / `AGENTS.md`. Repeatable, backs up what it
   changes, adopts older registrations of the same guard instead of duplicating them.
+  A reinstall keeps covering (and trusting) every Codex home of the earlier install,
+  and a failed reinstall of the same version puts the earlier installed copy back.

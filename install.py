@@ -470,27 +470,46 @@ def place_package(prefix):
     rev, dirty = source_revision()
     (staging / "BUILD.json").write_text(json.dumps({"version": version, "commit": rev, "dirty": dirty}, indent=2) + "\n")
     target = versions / version
+    replaced = None
     if target.exists():
-        old = Path(tempfile.mkdtemp(dir=versions, prefix=".old-"))
-        os.replace(target, old / version)
-        os.replace(staging, target)
-        shutil.rmtree(old)
-    else:
-        os.replace(staging, target)
+        # Reinstalling the same version: keep the old copy aside until the install
+        # is verified, so a failed install can put it back (see restore_version).
+        replaced = Path(tempfile.mkdtemp(dir=versions, prefix=".old-")) / version
+        os.replace(target, replaced)
+    os.replace(staging, target)
     current = prefix / "current"
     previous = os.readlink(current) if current.is_symlink() else None
     link = prefix / (".current-%d" % os.getpid())
     os.symlink(os.path.join("versions", version), link)
     os.replace(link, current)  # atomic switch: the registered path never disappears
-    return version, rev, dirty, previous
+    return version, rev, dirty, previous, replaced
+
+
+def restore_version(prefix, version, replaced):
+    """Undo place_package's replacement of an existing versions/<version>."""
+    target = prefix / "versions" / version
+    failed = Path(tempfile.mkdtemp(dir=prefix / "versions", prefix=".failed-"))
+    os.replace(target, failed / version)
+    os.replace(replaced, target)
+    shutil.rmtree(failed)
+    os.rmdir(replaced.parent)
 
 
 # ---------------------------------------------------------------- commands
 
-def targets(args):
+def targets(args, prefix):
+    """Claude home and Codex homes to act on. The Codex homes are the ones asked
+    for plus every home a previous install covered (install.json): their trust
+    entries live in the same managed block, so leaving one out would drop its
+    trust. To stop covering a home, uninstall and install again without it."""
     claude = None if args.no_claude else Path(args.claude_home).expanduser()
-    homes = [] if args.no_codex else [Path(h).expanduser() for h in (args.codex_home or [os.environ.get("CODEX_HOME") or "~/.codex"])]
-    return claude, homes
+    if args.no_codex:
+        return claude, []
+    homes = [Path(h).expanduser() for h in (args.codex_home or [os.environ.get("CODEX_HOME") or "~/.codex"])]
+    manifest = prefix / "install.json"
+    earlier = (json.loads(manifest.read_text()).get("codexHomes") or []) if manifest.exists() else []
+    homes += [Path(h) for h in earlier if Path(h).is_dir()]
+    return claude, unique_by_real(homes)
 
 
 def unique_by_real(paths):
@@ -505,15 +524,16 @@ def unique_by_real(paths):
 
 def apply(args, install):
     prefix = Path(args.prefix).expanduser()
-    claude, homes = targets(args)
+    claude, homes = targets(args, prefix)
     binary = codex_bin(args.codex_bin) if homes else None
     if homes and not binary:
         raise InstallError("no codex binary found; pass --codex-bin or --no-codex")
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     report: dict = {"action": "install" if install else "uninstall"}
     if install:
-        version, rev, dirty, previous = place_package(prefix)
+        version, rev, dirty, previous, replaced = place_package(prefix)
         report.update(version=version, commit=rev, dirty=dirty, previous=previous)
+    report["codexHomes"] = [str(h) for h in homes]
     backup = Backup(prefix, stamp)
     try:
         writes = []
@@ -561,6 +581,8 @@ def apply(args, install):
     except Exception:
         backup.restore()
         if install:
+            if replaced:
+                restore_version(prefix, version, replaced)
             current = prefix / "current"
             if report["previous"]:
                 link = prefix / (".current-%d" % os.getpid())
@@ -570,6 +592,8 @@ def apply(args, install):
                 current.unlink()
         raise
     report["backups"] = str(backup.dir) if backup.saved else None
+    if install and replaced:
+        shutil.rmtree(replaced.parent)
     if install:
         earlier = prefix / "install.json"
         backups = json.loads(earlier.read_text()).get("backups", []) if earlier.exists() else []
@@ -589,7 +613,7 @@ def apply(args, install):
 
 def status(args):
     prefix = Path(args.prefix).expanduser()
-    claude, homes = targets(args)
+    claude, homes = targets(args, prefix)
     out = {"prefix": str(prefix)}
     manifest = prefix / "install.json"
     out["installed"] = json.loads(manifest.read_text()) if manifest.exists() else None

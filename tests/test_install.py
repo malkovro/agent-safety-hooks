@@ -4,8 +4,11 @@ Requirements protected here: installing keeps every unrelated setting, replaces
 older registrations of the same guard instead of duplicating them, gives the
 same files when repeated, registers the guard at the stable installed path
 (not this checkout), and for Codex leaves the guard and the user's own hooks
-trusted (Codex silently skips untrusted hooks). The Codex test needs the real
-Codex binary because trust hashes come from it; it is skipped without one.
+trusted (Codex silently skips untrusted hooks), keeps the trust of every home
+covered by an earlier install when a reinstall names fewer homes, and when a
+reinstall fails verification puts back exactly what was installed before. The
+Codex trust tests need the real Codex binary because trust hashes come from it;
+they are skipped without one.
 """
 import json
 import os
@@ -152,6 +155,83 @@ class InstallTest(unittest.TestCase):
             hooks = ash.codex_hooks_list(binary, home)[0]
             self.assertEqual([(h["command"], h["trustStatus"]) for h in hooks], [("/opt/user/my-own-guard", "trusted")])
         self.assertNotIn(ash.TOML_BEGIN, read(config))
+
+    @unittest.skipIf(codex_binary() is None or sys.version_info < (3, 11), "needs the real Codex binary and Python 3.11+")
+    def test_codex_reinstall_with_fewer_homes_keeps_trust_of_earlier_homes(self):
+        sys.path.insert(0, str(ROOT))
+        import install as ash
+
+        binary = codex_binary()
+        main, alt = self.tmp / ".codex", self.tmp / ".codex-failover" / "api"
+        main.mkdir()
+        alt.mkdir(parents=True)
+        config = main / "config.toml"
+        config.write_text('model = "gpt-5.5"\n')
+        (alt / "config.toml").symlink_to(config)
+
+        self.install("--codex-home", str(main), "--codex-home", str(alt), "--codex-bin", binary, "--no-claude")
+        first = read(config)
+        # An ordinary reinstall naming only the main home must not drop the failover home's trust.
+        self.install("--codex-home", str(main), "--codex-bin", binary, "--no-claude")
+        self.assertEqual(read(config), first)
+        for home in (main, alt):
+            hooks = ash.codex_hooks_list(binary, home)[0]
+            self.assertEqual([(h["command"], h["trustStatus"]) for h in hooks], [(self.stable, "trusted")], home)
+        manifest = json.loads(read(self.prefix / "install.json"))
+        self.assertEqual(manifest["codexHomes"], [str(main), str(alt)])
+        status = run("status", "--prefix", str(self.prefix), "--codex-home", str(main), "--codex-bin", binary, "--no-claude")
+        self.assertEqual(status.returncode, 0, status.stdout + status.stderr)
+        self.assertIn(str(alt), json.loads(status.stdout)["codex"])
+
+    @unittest.skipIf(sys.version_info < (3, 11), "installer needs tomllib")
+    def test_failed_reinstall_of_same_version_restores_previous_installation(self):
+        settings = {"model": "opus"}
+        (self.claude / "settings.json").write_text(json.dumps(settings))
+        self.install("--no-codex")
+        version_dir = self.prefix / "versions" / read(ROOT / "VERSION").strip()
+        (version_dir / "MARKER").write_text("contents of the earlier install\n")
+
+        def snapshot():
+            files = {str(f.relative_to(self.prefix)): f.read_bytes() for f in sorted(self.prefix.rglob("*"))
+                     if f.is_file() and "backups" not in f.parts}
+            dirs = sorted(d.name for d in (self.prefix / "versions").iterdir())
+            return files, dirs, os.readlink(self.prefix / "current"), read(self.claude / "settings.json")
+
+        before = snapshot()
+        # A Codex that never trusts anything makes the post-write verification fail.
+        codex_home = self.tmp / ".codex"
+        codex_home.mkdir()
+        (codex_home / "config.toml").write_text('model = "gpt-5.5"\n')
+        fake = self.tmp / "untrusting-codex"
+        fake.write_text("#!%s\n%s" % (sys.executable, UNTRUSTING_CODEX))
+        fake.chmod(0o755)
+        proc = run("install", "--prefix", str(self.prefix), "--claude-home", str(self.claude),
+                   "--codex-home", str(codex_home), "--codex-bin", str(fake))
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("verification failed", proc.stderr)
+        self.assertEqual(snapshot(), before)
+        self.assertEqual(read(codex_home / "config.toml"), 'model = "gpt-5.5"\n')
+        self.assertEqual(read(version_dir / "MARKER"), "contents of the earlier install\n")
+
+
+# Stand-in for `codex app-server` that lists the hooks in $CODEX_HOME/config.toml
+# and reports every one of them untrusted.
+UNTRUSTING_CODEX = r"""
+import json, os, sys, tomllib
+home = os.environ["CODEX_HOME"]
+source = os.path.join(os.path.realpath(home), "config.toml")
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("id") == 1:
+        print(json.dumps({"id": 1, "result": {}}), flush=True)
+    elif msg.get("id") == 2:
+        with open(os.path.join(home, "config.toml"), "rb") as f:
+            groups = tomllib.load(f).get("hooks", {}).get("PreToolUse", [])
+        hooks = [{"source": "user", "command": h["command"], "currentHash": "sha256:fake", "key": "%s:pre_tool_use:%d:%d" % (source, i, j),
+                  "trustStatus": "untrusted", "sourcePath": source}
+                 for i, g in enumerate(groups) for j, h in enumerate(g.get("hooks", []))]
+        print(json.dumps({"id": 2, "result": {"data": [{"hooks": hooks, "errors": []}]}}), flush=True)
+"""
 
 
 if __name__ == "__main__":

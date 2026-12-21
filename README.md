@@ -30,6 +30,10 @@ Options:
   separately even when they share a `config.toml` via symlink, because Codex
   trusts a hook per home path, for example
   `--codex-home ~/.codex --codex-home ~/.codex-failover/api`.
+  Homes covered by an earlier install (`codexHomes` in `install.json`) stay
+  covered: a later `./install.py install` or `status` includes them even when
+  not named again, so their trust is kept. To stop covering a home, uninstall
+  and install again without it.
 - `--codex-bin PATH`: the real Codex binary. Defaults to
   `$AGENT_SAFETY_HOOKS_CODEX_BIN`, then `~/.codex/packages/standalone/current/bin/codex`,
   then `codex` on `PATH`. A wrapper that sets `CODEX_HOME` itself gives wrong
@@ -63,7 +67,9 @@ Options:
    already there, written by hand, it leaves it alone and adds no copy.
 6. Checks the result, using `hooks/list` for Codex: exactly one registration
    per hook, at the stable path, and trusted. If any check fails, it restores the
-   backups and the previous `current`.
+   backups, the previous `current` and, when the same version was reinstalled,
+   that version's earlier `versions/<version>/` contents (kept aside until the
+   checks pass).
 7. Writes `~/.local/share/agent-safety-hooks/install.json` with the version,
    commit, previous version, hook commands, targets and every backup directory so far.
 
@@ -84,9 +90,9 @@ entries.
   `ln -sfn versions/<old> ~/.local/share/agent-safety-hooks/current`.
   Codex trust covers the hook entry, not the script contents, so this needs no
   re-trust.
-- Remove: `./install.py uninstall` with the same `--codex-home` options. It
-  removes the registrations, their trust entries and the marked guidance
-  blocks, and keeps `versions/` and `backups/`.
+- Remove: `./install.py uninstall`, which also covers every Codex home listed
+  in `install.json`. It removes the registrations, their trust entries and the
+  marked guidance blocks, and keeps `versions/` and `backups/`.
 - By hand: copy the files listed in `backups/<timestamp>/files.json` back.
 
 ## Limits
