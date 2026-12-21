@@ -467,14 +467,14 @@ def read_exact(path):
         return f.read()
 
 
+_BREAKS = re.compile(r"(?:\r?\n)+")
+
+
 def _cut(text, start, end, nl):
     """text without text[start:end]. Only the line breaks next to the cut change:
     what is left on both sides is joined by one blank line."""
-    before, after = text[:start], text[end:]
-    while before.endswith(nl):
-        before = before[:-len(nl)]
-    while after.startswith(nl):
-        after = after[len(nl):]
+    before = re.sub(r"(?:\r?\n)+\Z", "", text[:start])
+    after = re.sub(r"\A(?:\r?\n)+", "", text[end:])
     if not before.strip():
         before = ""
     if before and after:
@@ -484,86 +484,102 @@ def _cut(text, start, end, nl):
     return after if after.strip() else ""
 
 
-def _standalone(text, start, end, nl):
+def _standalone(text, start, end):
     """Is text[start:end] a whole section: file start or a blank line before it,
     and after it the file end or (after blank lines) a heading of level 1 or 2,
     so no text of the user's runs on under the same heading?"""
     pre, post = text[:start], text[end:]
-    if pre.strip() and not pre.endswith(nl + nl):
+    if pre.strip() and not re.search(r"\r?\n\r?\n\Z", pre):
         return False
-    if post and not post.startswith(nl):
+    if post and not re.match(r"\r?\n", post):
         return False
     rest = post.lstrip("\r\n")
     return not rest.strip() or re.match(r"#{1,2}[ \t]", rest) is not None
 
 
-def _marked_blocks(text, nl):
-    """[(start, end)] of 0.1.0 marked blocks: each marker alone on its own line.
-    A begin marker without a matching end marker is not a block."""
-    blocks, pos = [], 0
-    begin_re = re.compile(r"(?m)^" + re.escape(MD_BEGIN) + r"[ \t]*(?=\r?\n|\Z)")
-    end_re = re.compile(r"(?m)^" + re.escape(MD_END) + r"[ \t]*(?=\r?\n|\Z)")
+_BEGIN = re.compile(r"(?m)^" + re.escape(MD_BEGIN) + r"[ \t]*(?=\r?\n|\Z)")
+_END = re.compile(r"(?m)^" + re.escape(MD_END) + r"[ \t]*(?=\r?\n|\Z)")
+
+
+def _marked_blocks(text):
+    """([(start, end, content)], unpaired): 0.1.0 marked blocks, each marker alone
+    on its own line, and the number of begin markers that have no end marker."""
+    blocks, unpaired, pos = [], 0, 0
     while True:
-        b = begin_re.search(text, pos)
+        b = _BEGIN.search(text, pos)
         if not b:
-            return blocks
-        e = end_re.search(text, b.end())
-        nb = begin_re.search(text, b.end())
+            return blocks, unpaired
+        e = _END.search(text, b.end())
+        nb = _BEGIN.search(text, b.end())
         if not e or (nb and nb.start() < e.start()):
+            unpaired += 1
             pos = b.end()
             continue
-        stop = e.end() + (len(nl) if text.startswith(nl, e.end()) else 0)
+        brk = re.match(r"\r?\n", text[e.end():])
+        stop = e.end() + (brk.end() if brk else 0)
         blocks.append((b.start(), stop, text[b.end():e.start()]))
         pos = stop
+
+
+def _known_patterns():
+    # Each known text, matching LF or CRLF line breaks.
+    return [re.compile(r"\r?\n".join(re.escape(line) for line in g.strip().split("\n")))
+            for g in LEGACY_GUIDANCE]
+
+
+def _nl(s):
+    return "\r\n" if "\r\n" in s else "\n"
 
 
 def md_clean(text):
     """Remove this package's guidance from a CLAUDE.md / AGENTS.md text.
     Returns (new_text, removed, kept): removed lists what was taken out; kept lists
-    marked blocks left alone because their content is not exactly a known text.
-    Line endings are kept (LF or CRLF, matching the file)."""
-    nl = "\r\n" if "\r\n" in text else "\n"
-    known = [g.strip().replace("\n", nl) for g in LEGACY_GUIDANCE]
-    removed, kept = [], []
+    what looks like this package's but is not exactly a known text, so was left
+    alone (a hand-edited marked block, a begin marker without its end marker).
+    Line endings are kept (LF or CRLF, also mixed)."""
+    removed = []
     while True:
-        for b, e, inner in _marked_blocks(text, nl):
-            if _is_known(inner.strip(), known, nl):
-                text = _cut(text, b, e, nl)
+        blocks, _ = _marked_blocks(text)
+        for b, e, inner in blocks:
+            if _is_known(inner):
+                text = _cut(text, b, e, _nl(text[b:e]))
                 removed.append("marked block")
                 break
         else:
             break
-    kept_ranges = [(b, e) for b, e, _ in _marked_blocks(text, nl)]
-    kept += ["marked block with changed content"] * len(kept_ranges)
-    for g in known:
+    for pattern in _known_patterns():
         pos = 0
         while True:
-            i = text.find(g, pos)
-            if i < 0:
+            m = pattern.search(text, pos)
+            if not m:
                 break
-            inside = any(b <= i < e for b, e in kept_ranges)
-            if not inside and _standalone(text, i, i + len(g), nl):
-                text = _cut(text, i, i + len(g), nl)
-                removed.append(g.splitlines()[0])
-                kept_ranges = [(b, e) for b, e, _ in _marked_blocks(text, nl)]
+            inside = any(b <= m.start() < e for b, e, _ in _marked_blocks(text)[0])
+            if not inside and _standalone(text, m.start(), m.end()):
+                text = _cut(text, m.start(), m.end(), _nl(m.group(0)))
+                removed.append(m.group(0).splitlines()[0])
                 pos = 0
             else:
-                pos = i + 1
+                pos = m.start() + 1
+    blocks, unpaired = _marked_blocks(text)
+    kept = ["marked block with changed content"] * len(blocks) + ["begin marker without end marker"] * unpaired
     return text, removed, kept
 
 
-def _is_known(inner, known, nl):
+def _is_known(inner):
     """Is the content of a marked block exactly one or more known texts joined by
     blank lines (as 0.1.0 wrote them)?"""
-    rest = inner
+    rest = inner.replace("\r\n", "\n").strip()
+    known = sorted((g.strip() for g in LEGACY_GUIDANCE), key=len, reverse=True)
+    if not rest:
+        return False
     while rest:
-        for g in sorted(known, key=len, reverse=True):
-            if rest.startswith(g) and (len(rest) == len(g) or rest[len(g):].startswith(nl + nl)):
-                rest = rest[len(g):].lstrip("\r\n")
+        for g in known:
+            if rest.startswith(g) and (len(rest) == len(g) or rest[len(g):].startswith("\n\n")):
+                rest = rest[len(g):].lstrip("\n")
                 break
         else:
             return False
-    return bool(inner)
+    return True
 
 
 def guidance_files(claude, homes):

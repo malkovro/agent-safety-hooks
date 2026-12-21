@@ -164,8 +164,8 @@ class InstallTest(unittest.TestCase):
             # the begin marker quoted in the user's text does not pair with the real block
             "marker-quoted": ("Note: `" + ash.MD_BEGIN + "` marks managed text.\n\n" + marked,
                               "Note: `" + ash.MD_BEGIN + "` marks managed text.\n"),
-            # a begin marker alone without its end, then a real block
-            "lone-begin": (ash.MD_BEGIN + "\nmine\n\n" + marked, ash.MD_BEGIN + "\nmine\n"),
+            # mixed line endings: the user's CRLF lines, 0.1.0's LF block
+            "mixed": ("A\r\n\r\n" + marked + "\nB\r\nC\r\n", "A\n\nB\r\nC\r\n"),  # only the junction changes
             # no trailing newline, extra blank lines at the end of the user's text
             "tail-kept": (marked + "\nuser\n\n\n", "user\n\n\n"),
         }
@@ -184,16 +184,25 @@ class InstallTest(unittest.TestCase):
     def test_marked_block_changed_by_hand_is_kept_and_reported(self):
         sys.path.insert(0, str(ROOT))
         import install as ash
-        for inner in ("## Heroku release inspection\n\nMy own words.\n",
-                      # 0.1.0 text plus the user's own lines inside the markers: keep all of it
-                      "my note\n\n" + ash.LEGACY_GUIDANCE[0] + "\nmore\n"):
-            with self.subTest(inner=inner[:20]):
-                text = "# Notes\n\n" + ash.MD_BEGIN + "\n" + inner + ash.MD_END + "\n"
+        g = ash.LEGACY_GUIDANCE[0]
+        marked = ash.MD_BEGIN + "\n" + g + ash.MD_END + "\n"
+        cases = [
+            ("# Notes\n\n" + ash.MD_BEGIN + "\n## Heroku release inspection\n\nMy own words.\n" + ash.MD_END + "\n",
+             None, "marked block with changed content"),
+            # 0.1.0 text plus the user's own lines inside the markers: keep all of it
+            ("# Notes\n\n" + ash.MD_BEGIN + "\nmy note\n\n" + g + "\nmore\n" + ash.MD_END + "\n",
+             None, "marked block with changed content"),
+            # end marker deleted: keep, and report rather than call it clean
+            ("A\n\n" + ash.MD_BEGIN + "\n" + g, None, "begin marker without end marker"),
+            # a lone begin marker, then a real block: the real block goes, the lone marker is reported
+            (ash.MD_BEGIN + "\nmine\n\n" + marked, ash.MD_BEGIN + "\nmine\n", "begin marker without end marker"),
+        ]
+        for text, want, reason in cases:
+            with self.subTest(text=text[:40]):
                 (self.claude / "CLAUDE.md").write_text(text)
                 out = json.loads(self.install("--no-codex").stdout)
-                self.assertEqual(exact(self.claude / "CLAUDE.md"), text)
-                self.assertEqual(out["guidance"][str(self.claude / "CLAUDE.md")]["keptChanged"],
-                                 ["marked block with changed content"])
+                self.assertEqual(exact(self.claude / "CLAUDE.md"), want or text)
+                self.assertEqual(out["guidance"][str(self.claude / "CLAUDE.md")]["keptChanged"], [reason])
                 st = run("status", "--prefix", str(self.prefix), "--claude-home", str(self.claude), "--no-codex")
                 self.assertEqual(st.returncode, 1)
 
