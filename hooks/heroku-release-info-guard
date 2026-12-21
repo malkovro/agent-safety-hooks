@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""PreToolUse hook (Claude Code and Codex): refuse `heroku releases:info` without --json.
+
+In heroku CLI 11.x, `releases:info` in its default text form and with -s/--shell
+fetches /apps/<app>/releases/<v>/config-vars and prints every config var (secrets)
+into the tool output. With --json it returns before that request. This hook reads
+the hook JSON on stdin, inspects only the Bash command text, and on an unsafe
+invocation prints a PreToolUse deny decision with the safe command. It never
+rewrites or runs anything. Any other command is allowed (no output, exit 0).
+"""
+import json
+import os
+import re
+import shlex
+import sys
+
+SEPARATORS = set("|;&()\n")
+SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
+JQ = "jq '{id, version, status, created_at, updated_at}'"
+
+
+def is_heroku(tok):
+    return (
+        os.path.basename(tok) == "heroku"
+        or tok in ("$HEROKU_BIN", "${HEROKU_BIN}")
+        or tok.endswith("/heroku/bin/run.js")
+        or tok.endswith("/heroku/bin/run")
+    )
+
+
+def tokenize(command):
+    lex = shlex.shlex(command, posix=True, punctuation_chars="();<>|&\n")
+    lex.whitespace = " \t\r"
+    lex.whitespace_split = True
+    lex.commenters = ""
+    return list(lex)
+
+
+def simple_commands(tokens):
+    cur = []
+    comment = False
+    for tok in tokens:
+        sep = bool(tok) and set(tok) <= SEPARATORS
+        # A word starting with # begins a shell comment. shlex drops quotes, so "#x"
+        # looks the same; end the comment at any separator, not only at a newline,
+        # so a quoted # can never hide a later command.
+        if comment and not sep:
+            continue
+        comment = False
+        if tok.startswith("#"):
+            comment = True
+            continue
+        if sep:
+            if cur:
+                yield cur
+            cur = []
+        else:
+            cur.append(tok)
+    if cur:
+        yield cur
+
+
+def inspect_args(args):
+    """Return (unsafe, release, app) for the tokens after `releases:info`."""
+    release = app = None
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            if release is None and i + 1 < len(args) and not args[i + 1].startswith("-"):
+                release = args[i + 1]
+            break
+        if a == "--json" or a.startswith("--json="):
+            return False, None, None
+        if a in ("--help", "-h"):
+            return False, None, None
+        if a in ("--app", "--remote", "-a", "-r"):
+            if a in ("--app", "-a") and i + 1 < len(args):
+                app = args[i + 1]
+            i += 2
+            continue
+        if a.startswith("--app="):
+            app = a[len("--app="):]
+        elif a.startswith("-") and not a.startswith("--") and len(a) > 1:
+            # combined short flags, e.g. -sa x, -ax, -s
+            body = a[1:]
+            for j, ch in enumerate(body):
+                if ch in "ar":
+                    val = body[j + 1:]
+                    if not val and i + 1 < len(args):
+                        val = args[i + 1]
+                        i += 1
+                    if ch == "a":
+                        app = val
+                    break
+        elif not a.startswith("-") and release is None:
+            release = a
+        i += 1
+    return True, release, app
+
+
+def find_unsafe(command, depth=0):
+    """Return (release, app) of the first unsafe invocation, or None."""
+    if depth > 4:
+        return None
+    try:
+        tokens = tokenize(command)
+    except ValueError:
+        if re.search(r"\bheroku\b[^|;&\n]*\breleases:info\b", command) and "--json" not in command:
+            return (None, None)
+        return None
+    for cmd in simple_commands(tokens):
+        for k, tok in enumerate(cmd):
+            # Command substitution inside a quoted word: "$(heroku releases:info ...)" or `...`
+            if ("$(" in tok or "`" in tok) and "releases:info" in tok:
+                inner = tok.replace("$(", " ; ").replace("`", " ; ").replace(")", " ; ")
+                hit = find_unsafe(inner, depth + 1)
+                if hit:
+                    return hit
+            # sh -c '...', bash -lc "..."
+            if os.path.basename(tok) in SHELLS and k + 2 < len(cmd) and re.fullmatch(r"-[a-z]*c[a-z]*", cmd[k + 1]):
+                hit = find_unsafe(cmd[k + 2], depth + 1)
+                if hit:
+                    return hit
+            if is_heroku(tok) and k + 1 < len(cmd) and cmd[k + 1] == "releases:info":
+                unsafe, release, app = inspect_args(cmd[k + 2:])
+                if unsafe:
+                    return (release, app)
+    return None
+
+
+def reason(release, app):
+    rel = (shlex.quote(release) + " ") if release else ""
+    app_s = shlex.quote(app) if app else "<app>"
+    safe = "heroku releases:info %s--app %s --json | %s" % (rel, app_s, JQ)
+    return (
+        "Blocked before execution: `heroku releases:info` without --json (default text "
+        "form or -s/--shell) fetches and prints the release's config vars, which are "
+        "secrets, into the tool output. Nothing was run. Use instead: %s  "
+        "(select only the metadata fields you need; filtering a Config vars section "
+        "out of raw output afterwards does not count)." % safe
+    )
+
+
+def main():
+    try:
+        payload = json.load(sys.stdin)
+    except ValueError:
+        return 0
+    if not isinstance(payload, dict) or payload.get("tool_name") not in (None, "Bash"):
+        return 0
+    command = (payload.get("tool_input") or {}).get("command")
+    if isinstance(command, list):
+        command = " ".join(shlex.quote(str(c)) for c in command)
+    if not isinstance(command, str) or "releases:info" not in command:
+        return 0
+    hit = find_unsafe(command)
+    if hit is None:
+        return 0
+    json.dump(
+        {
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": reason(*hit),
+            }
+        },
+        sys.stdout,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
