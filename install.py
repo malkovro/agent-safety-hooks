@@ -3,7 +3,14 @@
 
     ./install.py install   [options]   copy this version to a stable place and register its hooks
     ./install.py status    [options]   show the installed version and what each runtime has registered
-    ./install.py uninstall [options]   remove this package's registrations and instruction blocks
+    ./install.py uninstall [options]   remove this package's registrations
+
+The package is reactive only: it registers hooks and puts no rule text in model
+context (CLAUDE.md, AGENTS.md). A hook explains the mistake and gives the safe
+alternative only when it refuses a matching tool call. Install and uninstall
+also remove guidance that earlier versions placed in CLAUDE.md / AGENTS.md, but
+only text that matches it exactly (see LEGACY_GUIDANCE); anything else in those
+files is left as it is.
 
 Installing is safe to repeat. Each run replaces this package's own entries (and
 adopts older registrations of the same guard scripts, wherever they pointed)
@@ -36,11 +43,20 @@ REPO = Path(__file__).resolve().parent
 HOOKS = [
     ("PreToolUse", "Bash", "heroku-release-info-guard"),
 ]
-# Guidance placed in ~/.claude/CLAUDE.md and <codex home>/AGENTS.md, one file per guard.
-INSTRUCTIONS = [
-    "heroku-release-inspection.md",
+PAYLOAD = ["VERSION", "README.md", "CHANGELOG.md", "install.py", "hooks"]
+
+# Guidance that version 0.1.0 put into CLAUDE.md / AGENTS.md: between the MD_BEGIN
+# and MD_END markers, or the same text written there without the markers. Install
+# and uninstall remove exactly these texts (as whole blocks) and nothing else. Never edit an entry; add one only for text a released version installed.
+LEGACY_GUIDANCE = [
+    '## Heroku release inspection\n'
+    '\n'
+    "Never run `heroku releases:info` in its default text form or with `--shell`/`-s`: both print the release's config vars (secrets) into tool output. For release metadata use:\n"
+    '\n'
+    "    heroku releases:info <release> --app <app> --json | jq '{id, version, status, created_at, updated_at}'\n"
+    '\n'
+    'Select only the metadata fields you need before the output reaches you. Stripping a Config vars section after the raw output has been produced does not count. A pre-execution hook refuses the unsafe forms; do not work around it (scripts, `eval`, variables).\n',
 ]
-PAYLOAD = ["VERSION", "README.md", "CHANGELOG.md", "install.py", "hooks", "instructions"]
 
 CODEX_EVENT_KEYS = {"PreToolUse": "pre_tool_use"}
 TOML_BEGIN = "# >>> agent-safety-hooks managed block: do not edit, rerun install.py >>>"
@@ -443,32 +459,82 @@ def codex_check(binary, home, prefix):
     return issues
 
 
-# ---------------------------------------------------------------- instructions (Markdown)
+# ---------------------------------------------------------------- legacy guidance (Markdown)
 
-def instructions_text(root):
-    return "\n".join(Path(root, "instructions", f).read_text().strip() + "\n" for f in INSTRUCTIONS)
+def _cut(text, start, end):
+    """text without text[start:end], joining what is left with one blank line."""
+    before, after = text[:start].rstrip("\n"), text[end:].lstrip("\n")
+    before = before if before.strip() else ""
+    if before and after:
+        return before + "\n\n" + after
+    rest = before or after
+    return rest.rstrip("\n") + "\n" if rest.strip() else ""
 
 
-def md_edit(path, root, install):
-    text = Path(path).read_text() if Path(path).exists() else ""
-    if MD_BEGIN in text and MD_END in text:
-        b, e = text.index(MD_BEGIN), text.index(MD_END) + len(MD_END)
-        text = (text[:b].rstrip("\n") + "\n" + text[e:].lstrip("\n")).strip("\n")
-        text = text + "\n" if text else ""
-    skipped = []
-    if install:
-        parts = []
-        for f in INSTRUCTIONS:
-            body = Path(root, "instructions", f).read_text().strip()
-            heading = body.splitlines()[0].strip()
-            if any(line.strip() == heading for line in text.splitlines()):
-                skipped.append(heading)  # same guidance already there, written by hand: keep it, add no copy
+def _standalone(text, start, end):
+    """Is text[start:end] a whole block: blank line (or file start) before it,
+    and the file end, a blank line or a heading after it?"""
+    pre, post = text[:start], text[end:]
+    return (not pre.strip() or pre.endswith("\n\n")) and (
+        not post.strip() or post.startswith("\n\n") or post.startswith("\n#"))
+
+
+def md_clean(text):
+    """Remove this package's guidance from a CLAUDE.md / AGENTS.md text.
+    Returns (new_text, removed, kept): removed lists what was taken out; kept lists
+    marked blocks left alone because their content is not a known text."""
+    removed, kept = [], []
+    known = {g.strip() for g in LEGACY_GUIDANCE}
+    pos = 0
+    while True:
+        b = text.find(MD_BEGIN, pos)
+        if b < 0:
+            break
+        e = text.find(MD_END, b)
+        if e < 0:
+            kept.append("marked block without end marker")
+            break
+        inner = text[b + len(MD_BEGIN):e].strip()
+        if inner and all(part.strip() in known for part in _split_known(inner)):
+            text = _cut(text, b, e + len(MD_END))
+            removed.append("marked block")
+            pos = 0
+        else:
+            kept.append("marked block with changed content")
+            pos = e + len(MD_END)
+    for guidance in LEGACY_GUIDANCE:
+        g = guidance.strip()
+        pos = 0
+        while True:
+            i = text.find(g, pos)
+            if i < 0:
+                break
+            if _standalone(text, i, i + len(g)):
+                text = _cut(text, i, i + len(g))
+                removed.append(g.splitlines()[0])
+                pos = 0
             else:
-                parts.append(body)
-        if parts:
-            block = MD_BEGIN + "\n" + "\n\n".join(parts) + "\n" + MD_END + "\n"
-            text = (text.rstrip("\n") + "\n\n" if text.strip() else "") + block
-    return text, skipped
+                pos = i + 1
+    return text, removed, kept
+
+
+def _split_known(inner):
+    """Split the content of a 0.1.0 marked block into the known texts it joined."""
+    parts, rest = [], inner
+    while rest:
+        for g in sorted((g.strip() for g in LEGACY_GUIDANCE), key=len, reverse=True):
+            if rest.startswith(g) and (len(rest) == len(g) or rest[len(g):].startswith("\n\n")):
+                parts.append(g)
+                rest = rest[len(g):].lstrip("\n")
+                break
+        else:
+            return [rest]  # unknown content: not a known text
+    return parts
+
+
+def guidance_files(claude, homes):
+    files = [claude / "CLAUDE.md"] if claude else []
+    return files + unique_by_real([h / "AGENTS.md" for h in homes])
 
 
 # ---------------------------------------------------------------- package copy
@@ -573,9 +639,6 @@ def apply(args, install):
             text, removed = claude_edit(settings, prefix, install)
             writes.append((settings, text))
             report["claude"] = {"settings": str(settings), "replaced": removed}
-            md, skipped = md_edit(claude / "CLAUDE.md", prefix / "current" if install else REPO, install)
-            writes.append((claude / "CLAUDE.md", md))
-            report["claude"]["instructions_already_present"] = skipped
         if homes:
             hashes = codex_hashes(binary, prefix) if install else {}
             report["codex"] = []
@@ -586,10 +649,14 @@ def apply(args, install):
                 text, removed = codex_edit(its_homes[0] / "config.toml", its_homes, prefix, hashes, install)
                 writes.append((its_homes[0] / "config.toml", text))
                 report["codex"].append({"config": real, "homes": [str(h) for h in its_homes], "replaced": removed})
-            for agents in unique_by_real([h / "AGENTS.md" for h in homes]):
-                md, skipped = md_edit(agents, prefix / "current" if install else REPO, install)
-                writes.append((agents, md))
-                report.setdefault("codex_instructions_already_present", {})[str(agents)] = skipped
+        # No rule text in model context: take out guidance earlier versions added.
+        report["guidance"] = {}
+        for path in guidance_files(claude, homes):
+            if not Path(path).exists():
+                continue
+            text, removed, kept = md_clean(Path(path).read_text())
+            writes.append((path, text))
+            report["guidance"][str(path)] = {"removed": removed, "keptChanged": kept}
         for path, text in writes:
             old = Path(path).read_text() if Path(path).exists() else None
             if old == text or (old is None and not text):
@@ -657,6 +724,12 @@ def status(args):
         found = claude_registered(claude / "settings.json")
         out["claude"] = {"registered": [c for _, _, c in found]}
         ok &= sorted(c for _, _, c in found) == sorted(hook_command(prefix, s) for _, _, s in HOOKS)
+    out["guidance"] = {}
+    for path in guidance_files(claude, homes):
+        if Path(path).exists():
+            _, removed, kept = md_clean(Path(path).read_text())
+            out["guidance"][str(path)] = (removed + kept) or "none"
+            ok &= not (removed or kept)
     if homes:
         binary = codex_bin(args.codex_bin)
         out["codex"] = {}

@@ -11,6 +11,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # the upgrade test installs the v0.1.0 tag first
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -21,4 +23,6 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # the upgrade test installs the v0.1.0 tag first
       - run: /usr/bin/python3 --version && /usr/bin/python3 -m unittest discover -s tests -v

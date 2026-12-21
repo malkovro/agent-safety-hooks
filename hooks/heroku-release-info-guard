@@ -138,7 +138,8 @@ def reason(release, app):
         "form or -s/--shell) fetches and prints the release's config vars, which are "
         "secrets, into the tool output. Nothing was run. Use instead: %s  "
         "(select only the metadata fields you need; filtering a Config vars section "
-        "out of raw output afterwards does not count)." % safe
+        "out of raw output afterwards does not count). Do not work around this check "
+        "through a script, eval or a variable." % safe
     )
 
 
