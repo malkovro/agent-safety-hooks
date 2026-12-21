@@ -106,7 +106,8 @@ guidance, and only that guidance:
 Everything else in those files is kept byte for byte (LF or CRLF line endings
 included), apart from the line breaks where the removed block was. A marked
 block whose content was changed by hand is left in place, including any 0.1.0
-text inside it, and reported (`keptChanged`); `status` then reports it under
+text inside it, and reported (`keptChanged`), as is a begin marker whose end
+marker is missing; `status` then reports it under
 `guidance` and is not ok until you remove it yourself. A file that held nothing
 but the old guidance is left empty rather than deleted, so symlinks to it (for
 example a failover home's `AGENTS.md`) keep working. Rerun `install` once per
