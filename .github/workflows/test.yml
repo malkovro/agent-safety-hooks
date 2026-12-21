@@ -6,15 +6,19 @@ on:
     branches: [main]
 
 jobs:
-  test:
+  installer:
+    # The installer needs Python 3.11+ (tomllib).
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        # 3.9: oldest python3 the hooks meet (macOS system python); 3.11: the installer needs tomllib.
-        python: ["3.9", "3.11"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.python }}
+          python-version: "3.11"
       - run: python -m unittest discover -s tests -v
+
+  hooks-on-system-python:
+    # Hooks run as `#!/usr/bin/env python3`, which can be macOS's system Python (3.9).
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: /usr/bin/python3 --version && /usr/bin/python3 -m unittest discover -s tests -v
